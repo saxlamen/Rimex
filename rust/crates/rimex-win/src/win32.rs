@@ -59,9 +59,12 @@ pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const HWND_TOPMOST: HWND = -1;
+pub const SWP_NOSIZE: UINT = 0x0001;
+pub const SWP_NOMOVE: UINT = 0x0002;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
 pub const SWP_HIDEWINDOW: UINT = 0x0080;
+pub const SWP_NOOWNERZORDER: UINT = 0x0200;
 
 pub const INPUT_KEYBOARD: DWORD = 1;
 pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
@@ -289,6 +292,7 @@ extern "system" {
         uFlags: UINT,
     ) -> BOOL;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;

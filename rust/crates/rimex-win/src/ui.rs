@@ -151,6 +151,20 @@ impl CandidateWindow {
         }
     }
 
+    pub fn ensure_topmost(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     pub fn update_position_and_show(&self, state: &CandidateBarState) {
         if !state.visible {
             self.hide();
@@ -161,6 +175,8 @@ impl CandidateWindow {
         let (x, y) = self.compute_safe_position(win_w, win_h);
 
         unsafe {
+            // Show first, then promote to the top of the TOPMOST Z-order band.
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -168,10 +184,10 @@ impl CandidateWindow {
                 y,
                 win_w,
                 win_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             );
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             InvalidateRect(self.hwnd, std::ptr::null(), 1);
+            UpdateWindow(self.hwnd);
         }
     }
 

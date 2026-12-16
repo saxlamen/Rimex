@@ -262,24 +262,28 @@ mod win_app {
                 }
                 WM_TIMER => {
                     let fg = GetForegroundWindow();
-                    let need_refresh = APP.with(|cell| {
+                    let (need_refresh, keep_topmost_ui) = APP.with(|cell| {
                         let Ok(mut borrow) = cell.try_borrow_mut() else {
-                            return false;
+                            return (false, None);
                         };
                         let Some(st) = borrow.as_mut() else {
-                            return false;
+                            return (false, None);
                         };
                         if fg != 0 && fg != st.last_fg {
                             st.last_fg = fg;
                             let _ = st.ime.reset_context();
                             sync_ui_state(st);
-                            true
+                            (true, None)
+                        } else if st.ui_state.visible {
+                            (false, Some(st.ui))
                         } else {
-                            false
+                            (false, None)
                         }
                     });
                     if need_refresh {
                         PostMessageW(hwnd, WM_APP_REFRESH_UI, 0, 0);
+                    } else if let Some(ui) = keep_topmost_ui {
+                        ui.ensure_topmost();
                     }
                     0
                 }
