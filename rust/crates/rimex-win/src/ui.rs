@@ -22,6 +22,8 @@ pub struct CandidateBarState {
     pub selecting_candidates: bool,
     pub dark_theme: bool,
     pub model_label: String,
+    pub uia_fg_hwnd: HWND,
+    pub uia_caret_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl CandidateBarState {
@@ -177,7 +179,7 @@ impl CandidateWindow {
         }
 
         let (win_w, win_h) = self.measure_window_size(state);
-        let (x, y) = self.compute_safe_position(win_w, win_h);
+        let (x, y) = self.compute_safe_position(win_w, win_h, state);
 
         unsafe {
             // Show first, then promote to the top of the TOPMOST Z-order band.
@@ -298,8 +300,11 @@ impl CandidateWindow {
         out
     }
 
-    /// EDR-safe caret lookup via `GetGUIThreadInfo` + `ClientToScreen`, clamped to active monitor work area.
-    fn compute_safe_position(&self, win_w: i32, win_h: i32) -> (i32, i32) {
+    /// EDR-safe caret lookup:
+    /// 1) Win32 native `GetGUIThreadInfo` (`rcCaret` + `ClientToScreen`)
+    /// 2) Background UI Automation (`IUIAutomationTextPattern`) for Chrome/VS Code/Electron/Terminal
+    /// 3) Foreground window bottom-left fallback, always clamped to active monitor `rcWork`.
+    fn compute_safe_position(&self, win_w: i32, win_h: i32, state: &CandidateBarState) -> (i32, i32) {
         let fg = unsafe { GetForegroundWindow() };
         let mut anchor_x = 120i32;
         let mut anchor_y = 120i32;
@@ -333,7 +338,15 @@ impl CandidateWindow {
                     }
                 }
             }
-            // Fallback for Chrome/Electron/Windows Terminal: bottom-left of foreground window
+            // Priority 2: UI Automation caret rect (Chrome / VS Code / Electron / Windows Terminal)
+            if !found && state.uia_fg_hwnd == fg {
+                if let Some((left, top, _w, h)) = state.uia_caret_rect {
+                    anchor_x = left;
+                    anchor_y = top + h.max(16) + (6.0 * self.dpi_scale) as i32;
+                    found = true;
+                }
+            }
+            // Priority 3: bottom-left of foreground window
             if !found {
                 let mut r = RECT::default();
                 if unsafe { GetWindowRect(fg, &mut r) } != 0 && r.right > r.left && r.bottom > r.top {

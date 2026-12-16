@@ -6,7 +6,7 @@ use crate::decoder::RollingContextSession;
 use crate::english::apply_auto_space_en;
 use crate::memory::FastMemory;
 use crate::schemes::{
-    is_valid_quanpin_stream, parse_zhuyin_stream_with_spans, segment_quanpin_with_spans,
+    is_valid_quanpin_stream, parse_zhuyin_stream_with_options, segment_quanpin_with_spans,
     InputScheme,
 };
 use crate::shuangpin::is_valid_xiaohe;
@@ -66,6 +66,7 @@ pub struct SessionStatus {
     pub scheme: InputScheme,
     pub selecting_candidates: bool,
     pub auto_space_en: bool,
+    pub zhuyin_tone_fuzzy: bool,
 }
 
 pub struct ImeSession {
@@ -77,6 +78,7 @@ pub struct ImeSession {
     pub ascii_mode: bool,
     pub scheme: InputScheme,
     pub auto_space_en: bool,
+    pub zhuyin_tone_fuzzy: bool,
     pub selecting_candidates: bool,
     raw_keys: String,
     locked_segments: Vec<(String, String, String)>, // (raw_slice, xiaohe_slice, chosen_text)
@@ -99,6 +101,7 @@ impl ImeSession {
             ascii_mode: false,
             scheme: InputScheme::Xiaohe,
             auto_space_en: true,
+            zhuyin_tone_fuzzy: true,
             selecting_candidates: false,
             raw_keys: String::new(),
             locked_segments: Vec::new(),
@@ -190,11 +193,16 @@ impl ImeSession {
             scheme: self.scheme,
             selecting_candidates: self.selecting_candidates,
             auto_space_en: self.auto_space_en,
+            zhuyin_tone_fuzzy: self.zhuyin_tone_fuzzy,
         }
     }
 
     fn zhuyin_display_and_pending(&self) -> (String, String) {
-        let (spans, pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+        let (spans, pending) = parse_zhuyin_stream_with_options(
+            &self.raw_keys,
+            self.zhuyin_tone_fuzzy,
+            self.zhuyin_tone_fuzzy,
+        );
         let mut s = String::new();
         for (syl, _) in spans {
             s.push_str(&syl.display);
@@ -320,6 +328,8 @@ impl ImeSession {
             self.highlighted = 0;
             return;
         }
+        self.rolling.decoder.tone_fuzzy =
+            self.zhuyin_tone_fuzzy && self.scheme == InputScheme::Zhuyin;
         let locked_txt = self.locked_text();
         let top_k = if n_syl == 1 { usize::MAX } else { 5 };
 
@@ -513,7 +523,11 @@ impl ImeSession {
                 self.assemble_chinese_candidates(&syls, None, &ends, include_extra_en);
             }
             InputScheme::Zhuyin => {
-                let (spans, _pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+                let (spans, _pending) = parse_zhuyin_stream_with_options(
+                    &self.raw_keys,
+                    self.zhuyin_tone_fuzzy,
+                    self.zhuyin_tone_fuzzy,
+                );
                 if spans.is_empty() {
                     self.candidates.clear();
                     self.single_char_start_idx = 0;
@@ -555,7 +569,11 @@ impl ImeSession {
                 (end, rem)
             }
             InputScheme::Zhuyin => {
-                let (spans, pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+                let (spans, pending) = parse_zhuyin_stream_with_options(
+                    &self.raw_keys,
+                    self.zhuyin_tone_fuzzy,
+                    self.zhuyin_tone_fuzzy,
+                );
                 let end = spans.last().map(|&(_, e)| e).unwrap_or(0);
                 (end, pending)
             }
@@ -812,7 +830,11 @@ impl ImeSession {
                 return false;
             }
             if self.scheme == InputScheme::Zhuyin {
-                let (_disp, pending) = self.zhuyin_display_and_pending();
+                let (_spans, pending) = parse_zhuyin_stream_with_options(
+                    &self.raw_keys,
+                    self.zhuyin_tone_fuzzy,
+                    false,
+                );
                 if !pending.is_empty() {
                     self.raw_keys.push(' ');
                     self.selecting_candidates = false;
@@ -1159,5 +1181,65 @@ mod tests {
             assert!(ime.process_key(b as u32, 0));
         }
         assert_eq!(ime.take_commit().as_deref(), Some("API"));
+    }
+
+    #[test]
+    fn test_zhuyin_fuzzy_tone_toneless_and_tw_entities() {
+        let mut ime = make_session();
+
+        // 1. Taiwan local entities zero-shot #1 hits in Xiaohe
+        ime.set_scheme(InputScheme::Xiaohe);
+        for (keys, expected) in [
+            ("tdjidm", "台積電"),
+            ("lmfake", "聯發科"),
+            ("xmsuji", "鹹酥雞"),
+            ("hcuido", "好市多"),
+            ("dktdfg", "鼎泰豐"),
+            ("vsxnfuxk", "忠孝復興"),
+            ("yydrfapn", "雲端發票"),
+            ("lurzfj", "滷肉飯"),
+            ("yzyzka", "悠遊卡"),
+        ] {
+            let _ = ime.reset_context();
+            for &b in keys.as_bytes() {
+                assert!(ime.process_key(b as u32, 0));
+            }
+            assert_eq!(ime.get_context().candidates[0].0, expected, "Failed TW entity {keys}");
+        }
+
+        // 2. Zhuyin mistyped tone recovery (zhuyin_tone_fuzzy = true):
+        //    "su4cl3" (mistyped 4 instead of 3 for 你 in 你好) -> still #1 "你好"!
+        //    "5j3up " (valid tone-3 "主因" stays #1, while "注音" is rescued into Top-5!)
+        ime.set_scheme(InputScheme::Zhuyin);
+        ime.zhuyin_tone_fuzzy = true;
+        let _ = ime.reset_context();
+        for &b in b"su4cl3" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "你好");
+
+        let _ = ime.reset_context();
+        for &b in b"5j3up " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert!(ime.get_context().candidates.iter().any(|(t, _)| t == "注音"));
+
+        // 3. Zhuyin toneless fast typing: "sucl" + Enter -> "你好"
+        let _ = ime.reset_context();
+        for &b in b"sucl" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "你好");
+        assert!(ime.process_key(KEY_RETURN, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("你好"));
+
+        // 4. Toneless multi-char Taiwan entity: "tdjidm" / "5j4up" -> also works with fuzzy tones off for strict check
+        ime.zhuyin_tone_fuzzy = false;
+        let _ = ime.reset_context();
+        for &b in b"5j3up " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        // Without fuzzy tones, '主'(3) + '音'(1) -> 主音/主因, NOT 注音
+        assert_ne!(ime.get_context().candidates[0].0, "注音");
     }
 }

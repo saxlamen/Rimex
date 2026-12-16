@@ -19,6 +19,7 @@ from rimex.decoder import BeamSearchDecoder
 from rimex.model import RimexConfig, RimexLM
 from rimex.shuangpin import pinyin_to_xiaohe
 from rimex.tokenizer import CharTokenizer
+from rimex.tw_entities import merge_taiwan_entities
 from rimex.v2_assets_ext import (
     build_english_wordlist,
     build_toned_xiaohe_index,
@@ -371,8 +372,11 @@ def export_assets_rmxa(
         json.loads(priors_path.read_text(encoding="utf-8")) if priors_path.exists() else {}
     )
     essay_path = data_dir / "essay_phrases.json"
-    essay_phrases: dict[str, float] = (
+    base_phrases: dict[str, float] = (
         json.loads(essay_path.read_text(encoding="utf-8")) if essay_path.exists() else {}
+    )
+    essay_phrases, tw_entities_merged = merge_taiwan_entities(
+        base_phrases, vocab_chars=set(tokenizer.itos)
     )
 
     # Section 1: Vocab Table
@@ -505,6 +509,7 @@ def export_assets_rmxa(
         "n_xiaohe_codes": len(sorted_codes),
         "n_xiaohe_entries": entry_cursor,
         "n_phrases": len(sorted_phrases),
+        "n_tw_entities_merged": tw_entities_merged,
         "n_rare_codes": len(rare_table),
         "n_rare_chars": rare_char_count,
         "n_toned_buckets": len(toned_index),

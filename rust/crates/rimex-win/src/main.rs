@@ -10,6 +10,8 @@ mod tray;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod uia;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(not(windows))]
@@ -48,9 +50,10 @@ mod win_app {
         IDM_SCHEME_QUANPIN, IDM_SCHEME_XIAOHE, IDM_SCHEME_ZHUYIN, IDM_TOGGLE_AUTO_SPACE,
         IDM_TOGGLE_INCOGNITO, IDM_TOGGLE_KEY_BOTH, IDM_TOGGLE_KEY_CTRL_SPACE,
         IDM_TOGGLE_KEY_SHIFT, IDM_TOGGLE_MODE, IDM_TOGGLE_THEME, IDM_TOGGLE_TYPO,
-        WM_TRAY_CALLBACK,
+        IDM_TOGGLE_ZHUYIN_FUZZY, WM_TRAY_CALLBACK,
     };
     use crate::ui::{CandidateBarState, CandidateWindow};
+    use crate::uia::UiaTracker;
     use crate::win32::*;
 
     const FG_TIMER_ID: usize = 1;
@@ -66,6 +69,8 @@ mod win_app {
         ui: CandidateWindow,
         ui_state: CandidateBarState,
         tray: Option<TrayIcon>,
+        uia: Arc<UiaTracker>,
+        last_uia_surrounding: String,
         available_models: Vec<String>,
         hook: HHOOK,
         last_fg: HWND,
@@ -95,6 +100,7 @@ mod win_app {
         ime.ascii_mode = cfg.start_in_english;
         ime.scheme = cfg.scheme;
         ime.auto_space_en = cfg.auto_space_en;
+        ime.zhuyin_tone_fuzzy = cfg.zhuyin_tone_fuzzy;
         Ok(ime)
     }
 
@@ -130,6 +136,7 @@ mod win_app {
         let prev_ascii = st.ime.ascii_mode;
         let prev_scheme = st.ime.scheme;
         let prev_auto_space = st.ime.auto_space_en;
+        let prev_zy_fuzzy = st.ime.zhuyin_tone_fuzzy;
         st.ime.clear_composition();
         let mut next_cfg = st.cfg.clone();
         next_cfg.model = model_name.to_string();
@@ -137,6 +144,7 @@ mod win_app {
             new_ime.ascii_mode = prev_ascii;
             new_ime.scheme = prev_scheme;
             new_ime.auto_space_en = prev_auto_space;
+            new_ime.zhuyin_tone_fuzzy = prev_zy_fuzzy;
             st.ime = new_ime;
             st.cfg = next_cfg;
             st.cfg.save(&st.ini_path);
@@ -173,6 +181,7 @@ mod win_app {
             let mut swallow = false;
             let mut pending_commit: Option<String> = None;
             let mut refresh_hwnd: Option<HWND> = None;
+            let mut uia_req: Option<(Arc<UiaTracker>, HWND, HWND)> = None;
 
             // CRITICAL: Keep APP borrow strictly scoped to pure in-memory state updates!
             // Never call SendInput, SetWindowPos, ShowWindow, or PostMessageW while borrowed.
@@ -186,11 +195,24 @@ mod win_app {
 
                 if fg != 0 && fg != st.last_fg {
                     st.last_fg = fg;
+                    st.last_uia_surrounding.clear();
                     let _ = st.ime.reset_context();
                     sync_ui_state(st);
                     refresh_hwnd = Some(st.ui.hwnd);
+                    uia_req = Some((Arc::clone(&st.uia), fg, st.ui.hwnd));
                 }
 
+                // Password field bypass: never intercept or buffer keystrokes inside password boxes.
+                if fg != 0 && st.uia.is_password_focused(fg) {
+                    if st.ime.is_composing() {
+                        st.ime.clear_composition();
+                        sync_ui_state(st);
+                        refresh_hwnd = Some(st.ui.hwnd);
+                    }
+                    return;
+                }
+
+                let was_composing = st.ime.is_composing();
                 let action = handle_key_event(
                     &mut st.ime,
                     &mut st.shift_tap,
@@ -203,6 +225,10 @@ mod win_app {
                     win,
                     shift,
                 );
+                let now_composing = st.ime.is_composing();
+                if fg != 0 && !was_composing && now_composing {
+                    uia_req = Some((Arc::clone(&st.uia), fg, st.ui.hwnd));
+                }
                 let (commit, refresh_ui, is_consumed) = match action {
                     HookAction::PassThrough { commit, refresh_ui } => (commit, refresh_ui, false),
                     HookAction::Consumed { commit, refresh_ui } => (commit, refresh_ui, true),
@@ -216,6 +242,10 @@ mod win_app {
                     refresh_hwnd = Some(st.ui.hwnd);
                 }
             });
+
+            if let Some((uia, req_fg, notify_hwnd)) = uia_req {
+                uia.request_refresh(req_fg, notify_hwnd);
+            }
 
             if let Some(hwnd) = refresh_hwnd {
                 PostMessageW(hwnd, WM_APP_REFRESH_UI, 0, 0);
@@ -267,6 +297,47 @@ mod win_app {
                     }
                     0
                 }
+                WM_APP_UIA_READY => {
+                    let uia_arc = APP.with(|cell| {
+                        cell.try_borrow().ok().and_then(|b| b.as_ref().map(|st| Arc::clone(&st.uia)))
+                    });
+                    if let Some(uia) = uia_arc {
+                        let snap = uia.latest_snapshot();
+                        let need_refresh = APP.with(|cell| {
+                            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                                return false;
+                            };
+                            let Some(st) = borrow.as_mut() else {
+                                return false;
+                            };
+                            st.ui_state.uia_fg_hwnd = snap.fg_hwnd;
+                            st.ui_state.uia_caret_rect = snap.caret_rect;
+
+                            if snap.is_password && st.ime.is_composing() {
+                                st.ime.clear_composition();
+                                sync_ui_state(st);
+                                return true;
+                            }
+                            if !snap.is_password
+                                && snap.fg_hwnd == st.last_fg
+                                && !st.ime.is_composing()
+                            {
+                                if let Some(ref surr) = snap.surrounding {
+                                    if !surr.is_empty() && *surr != st.last_uia_surrounding {
+                                        if st.ime.set_surrounding_text(surr).is_ok() {
+                                            st.last_uia_surrounding = surr.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            st.ui_state.visible && snap.caret_rect.is_some()
+                        });
+                        if need_refresh {
+                            PostMessageW(hwnd, WM_APP_REFRESH_UI, 0, 0);
+                        }
+                    }
+                    0
+                }
                 WM_PAINT => {
                     let snap = APP.with(|cell| {
                         let Ok(borrow) = cell.try_borrow() else {
@@ -283,24 +354,28 @@ mod win_app {
                 }
                 WM_TIMER => {
                     let fg = GetForegroundWindow();
-                    let (need_refresh, keep_topmost_ui) = APP.with(|cell| {
+                    let (need_refresh, keep_topmost_ui, uia_req) = APP.with(|cell| {
                         let Ok(mut borrow) = cell.try_borrow_mut() else {
-                            return (false, None);
+                            return (false, None, None);
                         };
                         let Some(st) = borrow.as_mut() else {
-                            return (false, None);
+                            return (false, None, None);
                         };
                         if fg != 0 && fg != st.last_fg {
                             st.last_fg = fg;
+                            st.last_uia_surrounding.clear();
                             let _ = st.ime.reset_context();
                             sync_ui_state(st);
-                            (true, None)
+                            (true, None, Some((Arc::clone(&st.uia), fg, st.ui.hwnd)))
                         } else if st.ui_state.visible {
-                            (false, Some(st.ui))
+                            (false, Some(st.ui), None)
                         } else {
-                            (false, None)
+                            (false, None, None)
                         }
                     });
+                    if let Some((uia, req_fg, notify_hwnd)) = uia_req {
+                        uia.request_refresh(req_fg, notify_hwnd);
+                    }
                     if need_refresh {
                         PostMessageW(hwnd, WM_APP_REFRESH_UI, 0, 0);
                     } else if let Some(ui) = keep_topmost_ui {
@@ -320,6 +395,7 @@ mod win_app {
                                     st.ime.ascii_mode,
                                     st.ime.scheme,
                                     st.ime.auto_space_en,
+                                    st.ime.zhuyin_tone_fuzzy,
                                     st.ime.typo_tolerance,
                                     st.ime.memory.incognito,
                                     st.cfg.theme == "dark",
@@ -329,8 +405,8 @@ mod win_app {
                                 )
                             })
                         });
-                        if let Some((ascii, scheme, auto_sp, typo, incog, dark, tk, model, avail)) = menu_snap {
-                            show_context_menu(hwnd, ascii, scheme, auto_sp, typo, incog, dark, tk, &model, &avail);
+                        if let Some((ascii, scheme, auto_sp, zy_fuzzy, typo, incog, dark, tk, model, avail)) = menu_snap {
+                            show_context_menu(hwnd, ascii, scheme, auto_sp, zy_fuzzy, typo, incog, dark, tk, &model, &avail);
                         }
                     } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                         let pending = APP.with(|cell| {
@@ -397,6 +473,13 @@ mod win_app {
                                 st.ime.auto_space_en = !st.ime.auto_space_en;
                                 st.cfg.auto_space_en = st.ime.auto_space_en;
                                 st.cfg.save(&st.ini_path);
+                                should_refresh = true;
+                            }
+                            IDM_TOGGLE_ZHUYIN_FUZZY => {
+                                st.ime.zhuyin_tone_fuzzy = !st.ime.zhuyin_tone_fuzzy;
+                                st.cfg.zhuyin_tone_fuzzy = st.ime.zhuyin_tone_fuzzy;
+                                st.cfg.save(&st.ini_path);
+                                sync_ui_state(st);
                                 should_refresh = true;
                             }
                             IDM_TOGGLE_KEY_SHIFT => {
@@ -550,6 +633,10 @@ mod win_app {
         }
 
         let fg = unsafe { GetForegroundWindow() };
+        let uia = Arc::new(UiaTracker::start());
+        if fg != 0 {
+            uia.request_refresh(fg, ui.hwnd);
+        }
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 exe_dir,
@@ -561,6 +648,8 @@ mod win_app {
                 ui,
                 ui_state: CandidateBarState::default(),
                 tray,
+                uia,
+                last_uia_surrounding: String::new(),
                 available_models,
                 hook,
                 last_fg: fg,

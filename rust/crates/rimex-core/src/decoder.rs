@@ -29,6 +29,8 @@ pub struct BeamSearchDecoder {
     pub pref_biases: HashMap<usize, f32>,
     pub prior_weight: f32,
     pub lexicon_weight: f32,
+    pub tone_fuzzy: bool,
+    pub tone_mismatch_penalty: f32,
 }
 
 impl BeamSearchDecoder {
@@ -44,6 +46,8 @@ impl BeamSearchDecoder {
             pref_biases: HashMap::new(),
             prior_weight,
             lexicon_weight,
+            tone_fuzzy: false,
+            tone_mismatch_penalty: -3.5,
         }
     }
 
@@ -73,7 +77,11 @@ impl BeamSearchDecoder {
             let toned_tids = self.assets.lookup_toned(syllable, tone);
             if !toned_tids.is_empty() {
                 let exact = self.assets.lookup_xiaohe(syllable);
-                let mut out = Vec::with_capacity(toned_tids.len());
+                let mut out = Vec::with_capacity(if self.tone_fuzzy {
+                    exact.len().max(toned_tids.len())
+                } else {
+                    toned_tids.len()
+                });
                 let mut seen: HashMap<usize, ()> = HashMap::with_capacity(toned_tids.len());
                 for &tid_u16 in toned_tids {
                     let tid = tid_u16 as usize;
@@ -92,6 +100,21 @@ impl BeamSearchDecoder {
                     };
                     let pref = self.pref_biases.get(&tid).copied().unwrap_or(0.0);
                     out.push((tid, prior + pref));
+                }
+                if self.tone_fuzzy {
+                    for entry in exact {
+                        let tid = entry.token_id as usize;
+                        if seen.contains_key(&tid) {
+                            continue;
+                        }
+                        let prior = if self.prior_weight != 0.0 {
+                            self.prior_weight * entry.prior
+                        } else {
+                            0.0
+                        };
+                        let pref = self.pref_biases.get(&tid).copied().unwrap_or(0.0);
+                        out.push((tid, self.tone_mismatch_penalty + prior + pref));
+                    }
                 }
                 out.sort_by_key(|&(tid, _)| tid);
                 return out;

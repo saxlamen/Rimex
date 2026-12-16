@@ -123,7 +123,7 @@ def test_rmxa_assets_and_rare_hanzi_roundtrip(tmp_path: Path) -> None:
 
     # Binary search check on Section 3
     assert abs(assets.lookup_phrase_binary("企鵝") - 0.5543) < 1e-4
-    assert abs(assets.lookup_phrase_binary("動物園") - 0.5747) < 1e-4
+    assert abs(assets.lookup_phrase_binary("動物園") - 0.78) < 1e-4  # boosted by tw_entities
     assert assets.lookup_phrase_binary("不存在") is None
 
     # Rare Hanzi fallback coverage

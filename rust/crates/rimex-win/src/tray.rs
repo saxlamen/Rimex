@@ -16,6 +16,7 @@ pub const IDM_TOGGLE_INCOGNITO: usize = 1003;
 pub const IDM_TOGGLE_THEME: usize = 1004;
 pub const IDM_CLEAR_CTX: usize = 1005;
 pub const IDM_TOGGLE_AUTO_SPACE: usize = 1006;
+pub const IDM_TOGGLE_ZHUYIN_FUZZY: usize = 1007;
 pub const IDM_TOGGLE_KEY_SHIFT: usize = 1010;
 pub const IDM_TOGGLE_KEY_CTRL_SPACE: usize = 1011;
 pub const IDM_TOGGLE_KEY_BOTH: usize = 1012;
@@ -186,6 +187,7 @@ pub fn show_context_menu(
     ascii_mode: bool,
     scheme: InputScheme,
     auto_space_en: bool,
+    zhuyin_tone_fuzzy: bool,
     typo: bool,
     incognito: bool,
     dark_theme: bool,
@@ -275,6 +277,7 @@ pub fn show_context_menu(
     }
 
     let w_auto_sp = to_wide_null("中英自動補空白");
+    let w_zy_fuzzy = to_wide_null("注音聲調容錯 (含免聲調連打)");
     let w_typo = to_wide_null("容錯模式 (鄰近鍵糾錯)");
     let w_incog = to_wide_null("無痕模式 (不寫入硬碟)");
     let w_theme = to_wide_null("深色主題");
@@ -287,6 +290,12 @@ pub fn show_context_menu(
             MF_STRING | if auto_space_en { MF_CHECKED } else { 0 },
             IDM_TOGGLE_AUTO_SPACE,
             w_auto_sp.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if zhuyin_tone_fuzzy { MF_CHECKED } else { 0 },
+            IDM_TOGGLE_ZHUYIN_FUZZY,
+            w_zy_fuzzy.as_ptr(),
         );
         AppendMenuW(
             menu,

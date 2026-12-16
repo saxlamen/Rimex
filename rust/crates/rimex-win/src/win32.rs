@@ -50,6 +50,7 @@ pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_USER: UINT = 0x0400;
 pub const WM_APP_REFRESH_UI: UINT = WM_USER + 2;
+pub const WM_APP_UIA_READY: UINT = WM_USER + 3;
 
 pub const WS_POPUP: DWORD = 0x8000_0000;
 pub const WS_EX_TOPMOST: DWORD = 0x0000_0008;

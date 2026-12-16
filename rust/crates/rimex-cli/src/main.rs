@@ -574,6 +574,8 @@ fn eval_single_model(
     prior_weight: f32,
     lexicon_weight: f32,
     typo_tolerance: bool,
+    tone_fuzzy: bool,
+    tone_penalty: f32,
     limit: Option<usize>,
 ) -> Result<EvalStats, String> {
     let t_load = Instant::now();
@@ -587,6 +589,8 @@ fn eval_single_model(
         prior_weight,
         lexicon_weight,
     );
+    decoder.tone_fuzzy = tone_fuzzy;
+    decoder.tone_mismatch_penalty = tone_penalty;
     for (ch, b) in [
         ("喔", 1.5),
         ("哦", -1.5),
@@ -747,6 +751,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let mut prior_weight = 0.6f32;
     let mut lexicon_weight = 0.4f32;
     let mut typo_tolerance = false;
+    let mut tone_fuzzy = false;
+    let mut tone_penalty = -3.5f32;
     let mut scheme = InputScheme::Xiaohe;
     let mut limit: Option<usize> = None;
 
@@ -798,6 +804,14 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 typo_tolerance = true;
                 i += 1;
             }
+            "--tone-fuzzy" => {
+                tone_fuzzy = true;
+                i += 1;
+            }
+            "--tone-penalty" if i + 1 < args.len() => {
+                tone_penalty = args[i + 1].parse().unwrap_or(-3.5);
+                i += 2;
+            }
             "--limit" if i + 1 < args.len() => {
                 limit = args[i + 1].parse().ok();
                 i += 2;
@@ -811,8 +825,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let assets_load_ms = t_assets.elapsed().as_secs_f64() * 1000.0;
     let items = load_benchmark(&benchmark_path)?;
     println!(
-        "Loaded benchmark {:?} ({} items), assets {:?} ({:.1} ms, scheme={}, beam={}, threads={}, prior={:.2}, lex={:.2})",
-        benchmark_path, items.len(), assets_path, assets_load_ms, scheme.as_str(), beam_size, threads, prior_weight, lexicon_weight
+        "Loaded benchmark {:?} ({} items), assets {:?} ({:.1} ms, scheme={}, tone_fuzzy={}, tone_pen={:.1}, beam={}, threads={}, prior={:.2}, lex={:.2})",
+        benchmark_path, items.len(), assets_path, assets_load_ms, scheme.as_str(), tone_fuzzy, tone_penalty, beam_size, threads, prior_weight, lexicon_weight
     );
 
     if threads_sweep {
@@ -833,6 +847,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                     prior_weight,
                     lexicon_weight,
                     typo_tolerance,
+                    tone_fuzzy,
+                    tone_penalty,
                     Some(50),
                 )?;
                 let ms_syl = st.total_ms / (st.total_chars.max(1) as f64);
@@ -865,6 +881,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 prior_weight,
                 lexicon_weight,
                 typo_tolerance,
+                tone_fuzzy,
+                tone_penalty,
                 limit,
             )?;
             print_eval_stats(m, assets_load_ms, &st);
@@ -880,6 +898,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             prior_weight,
             lexicon_weight,
             typo_tolerance,
+            tone_fuzzy,
+            tone_penalty,
             limit,
         )?;
         print_eval_stats(&model_path.display().to_string(), assets_load_ms, &st);
@@ -935,6 +955,8 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let mut threads = 2usize;
     let mut incognito = false;
     let mut typo_tolerance = false;
+    let mut tone_fuzzy = false;
+    let mut tone_penalty = -3.5f32;
     let mut scheme = InputScheme::Xiaohe;
     let mut auto_space_en = true;
 
@@ -974,6 +996,14 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 typo_tolerance = true;
                 i += 1;
             }
+            "--tone-fuzzy" => {
+                tone_fuzzy = true;
+                i += 1;
+            }
+            "--tone-penalty" if i + 1 < args.len() => {
+                tone_penalty = args[i + 1].parse().unwrap_or(-3.5);
+                i += 2;
+            }
             "--no-auto-space" => {
                 auto_space_en = false;
                 i += 1;
@@ -987,6 +1017,8 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let assets = Arc::new(RmxAssets::load_file(&assets_path)?);
     let engine = Arc::new(RimexEngine::new(weights, threads));
     let mut decoder = BeamSearchDecoder::new(Arc::clone(&engine), Arc::clone(&assets), 0.6, 0.4);
+    decoder.tone_fuzzy = tone_fuzzy;
+    decoder.tone_mismatch_penalty = tone_penalty;
     for (ch, b) in [
         ("喔", 1.5),
         ("哦", -1.5),

@@ -897,17 +897,74 @@ pub fn parse_zhuyin_stream(keys: &str) -> (Vec<ZhuyinSyllable>, String) {
 
 /// Same as `parse_zhuyin_stream`, also returning the end byte offset in `keys` for each syllable.
 pub fn parse_zhuyin_stream_with_spans(keys: &str) -> (Vec<(ZhuyinSyllable, usize)>, String) {
+    parse_zhuyin_stream_with_options(keys, false, false)
+}
+
+/// Extended Zhuyin parser supporting optional toneless syllable splitting
+/// (e.g. `sucl` -> `ni(0) + hao(0)`) and finalizing a valid trailing syllable.
+pub fn parse_zhuyin_stream_with_options(
+    keys: &str,
+    allow_toneless_split: bool,
+    finalize_pending: bool,
+) -> (Vec<(ZhuyinSyllable, usize)>, String) {
     let mut syllables = Vec::new();
     let mut pending = PendingZhuyin::default();
+
+    let flush_toneless = |pending: &mut PendingZhuyin,
+                          end_byte: usize,
+                          syllables: &mut Vec<(ZhuyinSyllable, usize)>| {
+        if let Some(code) = zhuyin_to_xiaohe(pending.initial, pending.medial, pending.final_) {
+            let display = pending.render();
+            syllables.push((
+                ZhuyinSyllable {
+                    code,
+                    tone: 0,
+                    display,
+                },
+                end_byte,
+            ));
+            pending.clear();
+            true
+        } else {
+            false
+        }
+    };
 
     for (idx, ch) in keys.char_indices() {
         let Some(mapped) = map_zhuyin_key(ch) else {
             continue;
         };
         match mapped {
-            ZhuyinKey::Initial(sym) => pending.initial = Some(sym),
-            ZhuyinKey::Medial(sym) => pending.medial = Some(sym),
-            ZhuyinKey::Final(sym) => pending.final_ = Some(sym),
+            ZhuyinKey::Initial(sym) => {
+                if allow_toneless_split && !pending.is_empty() {
+                    let can_merge = pending.initial.is_none()
+                        && zhuyin_to_xiaohe(Some(sym), pending.medial, pending.final_).is_some();
+                    if !can_merge {
+                        let _ = flush_toneless(&mut pending, idx, &mut syllables);
+                    }
+                }
+                pending.initial = Some(sym);
+            }
+            ZhuyinKey::Medial(sym) => {
+                if allow_toneless_split && !pending.is_empty() {
+                    let can_merge = pending.medial.is_none()
+                        && zhuyin_to_xiaohe(pending.initial, Some(sym), pending.final_).is_some();
+                    if !can_merge {
+                        let _ = flush_toneless(&mut pending, idx, &mut syllables);
+                    }
+                }
+                pending.medial = Some(sym);
+            }
+            ZhuyinKey::Final(sym) => {
+                if allow_toneless_split && !pending.is_empty() {
+                    let can_merge = pending.final_.is_none()
+                        && zhuyin_to_xiaohe(pending.initial, pending.medial, Some(sym)).is_some();
+                    if !can_merge {
+                        let _ = flush_toneless(&mut pending, idx, &mut syllables);
+                    }
+                }
+                pending.final_ = Some(sym);
+            }
             ZhuyinKey::Tone(tone) => {
                 if pending.is_empty() {
                     continue;
@@ -928,6 +985,10 @@ pub fn parse_zhuyin_stream_with_spans(keys: &str) -> (Vec<(ZhuyinSyllable, usize
                 pending.clear();
             }
         }
+    }
+
+    if finalize_pending && !pending.is_empty() {
+        let _ = flush_toneless(&mut pending, keys.len(), &mut syllables);
     }
 
     (syllables, pending.render())

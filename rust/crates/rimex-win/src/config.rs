@@ -44,6 +44,7 @@ pub struct RimexConfig {
     pub assets: String,
     pub scheme: InputScheme,
     pub auto_space_en: bool,
+    pub zhuyin_tone_fuzzy: bool,
     pub threads: usize,
     pub beam_size: usize,
     pub incognito: bool,
@@ -61,6 +62,7 @@ impl Default for RimexConfig {
             assets: "assets.rmx".to_string(),
             scheme: InputScheme::Xiaohe,
             auto_space_en: true,
+            zhuyin_tone_fuzzy: true,
             threads: 4,
             beam_size: 12,
             incognito: false,
@@ -104,6 +106,9 @@ impl RimexConfig {
                 }
                 "auto_space_en" => {
                     cfg.auto_space_en = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
+                "zhuyin_tone_fuzzy" => {
+                    cfg.zhuyin_tone_fuzzy = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
                 "threads" => {
                     if let Ok(n) = val.parse::<usize>() {
@@ -168,6 +173,7 @@ impl RimexConfig {
              assets={}\n\
              scheme={}\n\
              auto_space_en={}\n\
+             zhuyin_tone_fuzzy={}\n\
              threads={}\n\
              beam_size={}\n\
              incognito={}\n\
@@ -180,6 +186,7 @@ impl RimexConfig {
             self.assets,
             self.scheme.as_str(),
             if self.auto_space_en { 1 } else { 0 },
+            if self.zhuyin_tone_fuzzy { 1 } else { 0 },
             self.threads,
             self.beam_size,
             if self.incognito { 1 } else { 0 },
@@ -220,6 +227,7 @@ model = rimex_26m_q4.rmx
 assets = assets.rmx
 scheme = zhuyin
 auto_space_en = 0
+zhuyin_tone_fuzzy = 0
 threads = 6
 beam_size = 12
 incognito = 1
@@ -233,6 +241,7 @@ theme = light
         assert_eq!(cfg.model, "rimex_26m_q4.rmx");
         assert_eq!(cfg.scheme, InputScheme::Zhuyin);
         assert!(!cfg.auto_space_en);
+        assert!(!cfg.zhuyin_tone_fuzzy);
         assert_eq!(cfg.threads, 6);
         assert_eq!(cfg.beam_size, 12);
         assert!(cfg.incognito);
@@ -248,6 +257,7 @@ theme = light
         assert_eq!(reparsed.model, cfg.model);
         assert_eq!(reparsed.scheme, cfg.scheme);
         assert_eq!(reparsed.auto_space_en, cfg.auto_space_en);
+        assert_eq!(reparsed.zhuyin_tone_fuzzy, cfg.zhuyin_tone_fuzzy);
         assert_eq!(reparsed.incognito, cfg.incognito);
         assert_eq!(reparsed.start_in_english, cfg.start_in_english);
         assert_eq!(reparsed.toggle_key, ToggleKey::CtrlSpace);
