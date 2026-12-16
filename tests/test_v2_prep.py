@@ -73,3 +73,34 @@ def test_extract_essay_phrases_filters_and_normalizes(tmp_path: Path) -> None:
     assert "簡体字" not in data
     assert "冇嘢" not in data
     assert "缺字詞" not in data
+
+
+def test_taiwan_pronunciation_fixes_and_secondary_priors() -> None:
+    vocab = "大姊打字目的的確第一我的括號發酵步驟骰子攜帶很熟堤防"
+    lines = [
+        "我想練習打字",
+        "大姊回來了",
+        "我的目的很明確",
+        "這的確是真的",
+        "今天是第一天",
+        "刮括號發酵步驟骰子攜帶很熟堤防",
+    ] * 25
+
+    index, priors = build_calibrated_xiaohe_index_and_priors(
+        vocab, lines, min_ratio=0.01, min_count=5, max_lines=500
+    )
+
+    assert "姊" in index["jp"] and "姊" in index["zi"]
+    assert priors["jp"]["姊"] == 0.0
+    assert priors["zi"]["姊"] == -4.0
+
+    assert "的" in index["de"] and "的" in index["di"]
+    assert priors["di"]["的"] == -3.0
+
+    assert "括" in index["gx"] and priors["gx"]["括"] == 0.0
+    assert "酵" in index["xn"] and priors["xn"]["酵"] == 0.0
+    assert "驟" in index["zz"] and priors["zz"]["驟"] == 0.0
+    assert "骰" in index["ud"] and priors["ud"]["骰"] == 0.0
+    assert "熟" in index["uz"] and priors["uz"]["熟"] == 0.0
+    assert "攜" in index["xi"] and priors["xi"]["攜"] == 0.0
+    assert "堤" in index["ti"] and priors["ti"]["堤"] == 0.0

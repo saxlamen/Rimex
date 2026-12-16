@@ -89,6 +89,17 @@ TAIWAN_PHRASE_OVERRIDES: dict[str, tuple[str, ...]] = {
     "著急": ("zhao", "ji"),
     "著火": ("zhao", "huo"),
     "睡著": ("shui", "zhao"),
+    "大姊": ("da", "jie"),
+    "姊姊": ("jie", "jie"),
+    "姊妹": ("jie", "mei"),
+    "學姊": ("xue", "jie"),
+    "括號": ("gua", "hao"),
+    "發酵": ("fa", "xiao"),
+    "酵素": ("xiao", "su"),
+    "步驟": ("bu", "zou"),
+    "骰子": ("shai", "zi"),
+    "堤防": ("ti", "fang"),
+    "攜帶": ("xi", "dai"),
 }
 
 # Single-character primary Taiwan overrides when not covered by a longer phrase.
@@ -115,6 +126,7 @@ TAIWAN_CHAR_OVERRIDES: dict[str, str] = {
     "呀": "ya",
     "耶": "ye",
     "啥": "sha",
+    "姊": "jie",
 }
 
 # Additional valid pinyins per character for reverse lookup (xiaohe -> candidate chars).
@@ -186,7 +198,7 @@ TAIWAN_CHAR_EXTRA_PINYINS: dict[str, tuple[str, ...]] = {
     "省": ("sheng", "xing"),
     "率": ("lv", "shuai"),
     "給": ("gei", "ji"),
-    "落": ("luo", "la"),
+    "落": ("luo", "la", "lao"),
     "露": ("lu", "lou"),
     "模": ("mo", "mu"),
     "解": ("jie", "xie"),
@@ -237,6 +249,28 @@ TAIWAN_CHAR_EXTRA_PINYINS: dict[str, tuple[str, ...]] = {
     "只": ("zhi",),
     "切": ("qie",),
     "發": ("fa",),
+    "姊": ("jie", "zi"),
+    "熟": ("shu", "shou"),
+    "括": ("kuo", "gua"),
+    "酵": ("jiao", "xiao"),
+    "堤": ("di", "ti"),
+    "驟": ("zhou", "zou"),
+    "骰": ("tou", "shai"),
+    "攜": ("xie", "xi"),
+    "艘": ("sou", "sao"),
+    "棲": ("qi", "xi"),
+    "拎": ("lin", "ling"),
+    "幢": ("chuang", "zhuang"),
+    "莘": ("shen", "xin"),
+    "的": ("de", "di"),
+    "地": ("di", "de"),
+    "色": ("se", "shai"),
+    "弄": ("nong", "long"),
+    "凹": ("ao", "wa"),
+    "雀": ("que", "qiao"),
+    "核": ("he", "hu"),
+    "秘": ("mi", "bi"),
+    "尋": ("xun", "xin"),
 }
 
 _MAX_PHRASE_LEN = max((len(k) for k in TAIWAN_PHRASE_OVERRIDES), default=1)
@@ -405,6 +439,35 @@ TAIWAN_EQUAL_PREFERRED_CODES: dict[str, tuple[str, ...]] = {
     "血": ("xp", "xt"),
     "喔": ("oo", "wo"),
     "欸": ("ei", "ai"),
+    "姊": ("jp",),
+    "熟": ("uu", "uz"),
+    "括": ("ko", "gx"),
+    "酵": ("jn", "xn"),
+    "堤": ("di", "ti"),
+    "驟": ("vz", "zz"),
+    "骰": ("tz", "ud"),
+    "攜": ("xp", "xi"),
+    "艘": ("sz", "sc"),
+    "棲": ("qi", "xi"),
+    "拎": ("lb", "lk"),
+    "幢": ("il", "vl"),
+    "莘": ("uf", "xb"),
+}
+
+# Explicit soft log-prior penalties for valid secondary readings so high-frequency
+# characters never hijack ordinary homophones (e.g., 姊/zi never hijacks 打字).
+TAIWAN_SECONDARY_PRIOR_OVERRIDES: dict[tuple[str, str], float] = {
+    ("姊", "zi"): -4.0,
+    ("的", "di"): -3.0,
+    ("地", "de"): -2.5,
+    ("色", "ud"): -2.5,
+    ("弄", "ls"): -2.0,
+    ("凹", "wa"): -1.5,
+    ("落", "lc"): -2.5,
+    ("雀", "qn"): -2.0,
+    ("核", "hu"): -2.5,
+    ("秘", "bi"): -3.0,
+    ("尋", "xb"): -2.5,
 }
 
 
@@ -468,12 +531,20 @@ def build_calibrated_xiaohe_index_and_priors(
             }
             max_raw = max(raw_logs.values())
             char_code_priors = {
-                code: (0.0 if code in equal_set else round(raw_logs[code] - max_raw, 4))
+                code: (
+                    TAIWAN_SECONDARY_PRIOR_OVERRIDES[(ch, code)]
+                    if (ch, code) in TAIWAN_SECONDARY_PRIOR_OVERRIDES
+                    else (0.0 if code in equal_set else round(raw_logs[code] - max_raw, 4))
+                )
                 for code in allowed
             }
         else:
             char_code_priors = {
-                code: (0.0 if (i == 0 or code in equal_set) else -2.0)
+                code: (
+                    TAIWAN_SECONDARY_PRIOR_OVERRIDES[(ch, code)]
+                    if (ch, code) in TAIWAN_SECONDARY_PRIOR_OVERRIDES
+                    else (0.0 if (i == 0 or code in equal_set) else -2.0)
+                )
                 for i, code in enumerate(allowed)
             }
 
