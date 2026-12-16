@@ -1,0 +1,146 @@
+# Rimex 開發進度與技術紀錄
+
+> **專案定位**：從零打造的「**小鶴雙拼 × 純台灣繁中超小語境模型（Tiny LM）**」零依賴純 Rust 自適應輸入法。  
+> **更新日期**：2026-12-16  
+> **目前狀態**：✅ 已完成模型訓練、蒸餾、量化、零依賴純 Rust 核心與 **Windows 免安裝綠色版（`rimex-win.exe`）**，已於 Windows 實機盲打驗證中。
+
+---
+
+## 一、核心架構與設計決策
+
+相較於「讓小模型硬背雙拼映射」或「扛 350MB+ 大模型 GGUF」，Rimex 採取 **規則與語言模型徹底分家** 的輕量架構：
+
+```text
+鍵盤輸入（小鶴雙拼鍵流）
+  │
+  ▼
+[ 1. 確定性小鶴雙拼與台灣讀音層 ]
+  • 雙拼切分、QWERTY 相鄰鍵容錯、現代台灣讀音校準（過濾古文幽靈多音字）
+  • 逐段選字鎖定（Progressive Prefix Selection）+ 22,344 冷僻字保底表
+  │
+  ▼
+[ 2. 超小語境模型（純台灣繁中 Causal LM）]
+  • 字元級詞表（7,996 常用繁中字 → 1 個雙拼音節 = 1 個 Token，零對齊誤差）
+  • 128～256 半視窗滾動 KV Cache（永遠保有 128+ 字上下文且不產生 RoPE 飄移）
+  • Batched Constrained Beam Search（beam=12）+ AVX2/FMA 批次量化矩陣運算
+  │
+  ▼
+[ 3. 混合打分與個人記憶層 ]
+  • 現代讀音先驗（xiaohe_priors）+ Rime essay.txt 18.5 萬詞庫二進位二分搜尋加權
+  • 無副作用台灣慣用字偏好（喔>哦、欸>誒、扣異體字 臺/裏/着）
+  • 本地快層記憶（FastMemory，7 天指數衰減，支援無痕模式不寫硬碟）
+```
+
+### 關鍵設計亮點（企業資安與極致輕量）
+* **100% 純 Rust `std` 零第三方套件**：`rimex-core`、`rimex-cli`、`rimex-win` 皆無外部 Crate 依賴。
+* **Windows 免 Admin 綠色版（`rimex-win.exe`，609 KB）**：不寫機碼、不加殼、不打包腳本；PE 匯入表實測 **零網路 DLL（無 `ws2_32` / `winhttp` / `wininet`）**、**零機碼 API（無 `advapi32`）**、**零跨進程注入 API（無 `OpenProcess` / `ReadProcessMemory` / `CreateRemoteThread`）**。
+* **同一顆核心跨平台**：透過內建 C ABI（`rimex_core.dll` / `librimex_core.so` / 靜態連結）可同時支援 Windows 綠色版、Rabbit（AHK v2）、Linux Fcitx5 及未來 macOS / iOS。
+
+---
+
+## 二、開發里程碑總覽
+
+| 階段 | 內容 | 狀態 | 關鍵產出 |
+|---|---|:-:|---|
+| **Stage A** | 環境建置（`uv` Python 3.12 + CUDA）、標準小鶴雙拼引擎、台灣讀音字典、HuggingFace 繁中語料探勘 | ✅ 完成 | `src/rimex/shuangpin.py`, `src/rimex/lexicon.py` |
+| **Stage B** | v1 公開語料串流清洗（69.8 萬句 / 3,790 萬 tokens）、字元級詞表與 200 句基準考卷 | ✅ 完成 | `src/rimex/data_prep.py`, `src/rimex/tokenizer.py`, `data/benchmark_200.jsonl` |
+| **Stage C** | v1 16.9M Causal LM 訓練（RTX 3070，7m49s）、Beam Search 解碼器、終端機試打 CLI | ✅ 完成 | `src/rimex/model.py`, `train.py`, `decoder.py`, `cli.py`, `checkpoints/rimex_17m_best.pt` |
+| **Fix 1** | 語料校準讀音索引（清除 `吃/支/切→qi`、`拆→qu`、`阿→ee` 等古文幽靈音）、加入 `FastMemory` 與多段試打 | ✅ 完成 | `src/rimex/memory.py`（零重訓 Top-1 +7.0%） |
+| **Stage D1–D2** | **v2 純台灣語料升級**（224 萬句 / 1.29 億 tokens，移除大陸網文 C4）、讀音先驗 + Rime `essay.txt` 詞庫融合、訓練 **26.6M 模型**（24m50s） | ✅ 完成 | `data_v2/`, `checkpoints/rimex_26m_v2_best.pt` |
+| **瘦身 Step 1** | **知識蒸餾**（26.6M 老師 → **8.34M GQA 學生**，KV Cache 省 75%）+ `beam=4/6/8/12` 帕累托實測 | ✅ 完成 | `src/rimex/distill.py`, `checkpoints/rimex_8m_gqa_best.pt` |
+| **瘦身 Step 2** | 設計零依賴二進位格式 `RMX1`（Q8_0 / Q4_0）與 `RMXA`（含 22,344 冷僻字保底表）、完整量化考卷驗證 | ✅ 完成 | `src/rimex/export.py`, `exports/*.rmx`, `exports/assets.rmx` |
+| **瘦身 Step 3** | **零依賴純 Rust 核心**（`rimex-core` + `rimex-cli`），AVX2/FMA 批次量化矩陣、IME 狀態機、C ABI、黃金向量 100% 對齊 | ✅ 完成 | `rust/crates/rimex-core/`, `rust/crates/rimex-cli/` |
+| **瘦身 Step 4** | **純 Rust 綠色免安裝 Windows 前端**（`rimex-win.exe`）交叉編譯、PE 資安匯入表驗證、實機除錯與手感迭代 | ✅ 完成 | `rust/crates/rimex-win/`, `dist/rimex-win-portable/` |
+
+---
+
+## 三、語料與模型演進數據
+
+### 1. 語料規模比較（嚴格零洩漏驗證）
+| 版本 | 語料來源 | 清洗後句數 | Tokens 總數 | 詞表大小 | UNK 比例 |
+|---|---|---:|---:|---:|---:|
+| **v1 (`data/`)** | 45% PTT 長文 + 10% PTT 八卦 + 20% `.tw` CC + 25% C4 | 698,111 | 37.99M | 7,178 | 0.0126% |
+| **v2 (`data_v2/`)** | **66.8% PTT 長文 + 27.8% `.tw` CC + 5.5% PTT 八卦（零 C4 網文）** | **2,243,055** | **129.22M** | **7,996** | **0.0047%** |
+
+* 基準考卷：舊考卷 `data/benchmark_200.jsonl`（200 句）與純台灣考卷 `data_v2/benchmark_tw_200.jsonl`（200 句，含 51 句帶前文語境），共 400 題確認與訓練／驗證集 **0 筆重疊**、理論上限 **100.0%**。
+
+### 2. 模型訓練與驗證困惑度（RTX 3070 8GB, BF16）
+| 模型 | 架構 | 參數量 | 訓練耗時 | 峰值顯存 | `val_ppl` |
+|---|---|---:|---:|---:|---:|
+| **v1 基線** | 8L / d384 / 6H (MHA) | 16.92M | 7m 49s | 3.56 GB | 38.04 |
+| **v2 老師** | 8L / d512 / 8H (MHA) | 26.65M | 24m 50s | 2.38 GB | **26.74** |
+| **v2 蒸餾學生** | 8L / d256 / 4Q-2KV (**GQA**) | **8.34M** | 30m 31s | 3.10 GB | **31.84** |
+
+### 3. 原生純 Rust CPU 實測總表（Ryzen 5 5600X，4 執行緒，`beam=12`，純台灣 200 句零記憶考卷）
+| 模型檔 | 檔案大小 | 啟動載入 | 常駐記憶體 | 單音節延遲 | 字準確率 | 整句 Top-1 / Top-5 | 日常口語 Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`rimex_8m_q8.rmx`** ⭐ *(輕量主力)* | **8.47 MiB** | **14.6 ms** | **23.6 MB** | **3.33 ms** | **93.41%** | 63.5% / 75.0% | **95.0%** |
+| `rimex_8m_q4.rmx` | 5.47 MiB | 14.3 ms | 44.7 MB | 3.54 ms | 93.00% | 62.0% / 73.0% | 80.0% |
+| **`rimex_26m_q4.rmx`** ⭐ *(頂配精準)* | **16.28 MiB** | **26.9 ms** | **40.9 MB** | **8.30 ms** | **94.53%** | **68.0% / 79.5%** | **90.0%** |
+| `rimex_26m_q8.rmx` | 27.03 MiB | 36.7 ms | 51.6 MB | 8.24 ms | 94.67% | 69.0% / 80.0% | 90.0% |
+
+* **資產檔 `exports/assets.rmx`**：`2.65 MiB`（7,996 詞表 + 405 音節讀音先驗 + 185,812 Rime 詞條 + 22,344 冷僻字保底表）。
+* **整包 Windows 綠色資料夾最小體積**：
+  * 輕量包（`rimex-win.exe` + `rimex_8m_q8.rmx` + `assets.rmx`）≈ **11.7 MiB**
+  * 頂配包（`rimex-win.exe` + `rimex_26m_q4.rmx` + `assets.rmx`）≈ **19.5 MiB**
+
+---
+
+## 四、Windows 實機測試與關鍵除錯紀錄
+
+1. **古文幽靈多音字污染**：`pypinyin(heteronym=True)` 導致 `吃/支/切→qi`、`拆→qu`、`阿→ee` 搶佔候選 → 改以 25～50 萬句現代語料校準頻率＋讀音先驗，零重訓整體 Top-1 暴升 **+7.0%**。
+2. **台灣慣用字與讀音補強**：補上 `欸→ei`（原只映射在 `ai`），預設套用無同音副作用偏好表：`喔:1.5, 哦:-1.5, 欸:1.5, 誒:-2.0, 臺:-1.5, 裏:-2.0, 着:-2.0`（驗證 `太好`/`處理` 不被誤傷）。
+3. **打字即閃退修復**：`ll_keyboard_proc` 與 `WM_TRAY_CALLBACK` 持有 `RefCell` 借用期間呼叫同步 Win32 API（`SetWindowPos` / `ShowWindow` / `TrackPopupMenu`）觸發重入 panic → 全面改為「釋放借用後非同步 `PostMessageW` 刷新」＋ FFI 邊界 `catch_unwind`。
+4. **遠端桌面按鍵無反應修復**：遠端桌面／虛擬鍵盤鍵入皆帶 `LLKHF_INJECTED` 標記 → 改以專屬簽名 `RIMEX_EXTRA_INFO (0x52494D58)` 僅放行自身 `SendInput` 輸出。
+5. **`Shift` 切換中英卡死修復**：原本吞掉 `Shift` 的 `WM_KEYUP` 導致修飾鍵卡住 → 改為 `PassThrough` 永遠放行 `Shift UP`，並新增托盤可選切換鍵（`Shift` / `Ctrl+Space` / 兩者皆可）、藍 `R`/灰 `E` 雙色托盤圖示、方向鍵 `↑`/`↓` 翻頁。
+6. **逐段鎖定選字 + 自動學會人名（如「廖語澄」）**：同一次 Beam Search 零開銷回收前綴候選，支援 `Tab` 直跳單字頁逐段鎖定，拼完後自動寫入 `FastMemory`，第二次直接 `#1` 命中。
+7. **單音節第 13 名以後常用字黑洞修復（如「廖能煦」的 `煦`）**：單音節解碼原本受限 `beam_size=12` 截斷常用字又排除於冷僻字表外 → 改為單音節完整輸出全部常用字＋全部冷僻字。
+
+### 自動化驗證現況
+* Python 單元測試（`pytest`）：**31 / 31 通過**
+* Rust Workspace 測試（`cargo test --release --workspace`）：**14 / 14 通過**
+* Rust vs Python 黃金向量驗算（`rimex-cli verify`）：**5 / 5 完全對齊（誤差 `< 0.0002`）**
+* Windows `rimex-win.exe` PE 匯入表安全稽核：**零網路 / 零機碼 / 零跨進程注入 API**
+
+---
+
+## 五、專案目錄結構
+
+```text
+Rimex/
+├── docs/PROGRESS.md                  # 本進度與技術文件
+├── pyproject.toml                    # Python 訓練與資料工程套件設定
+├── src/rimex/                        # Python 訓練、語料、蒸餾、量化匯出管線
+│   ├── shuangpin.py                  # 標準小鶴雙拼雙向引擎與鄰近鍵容錯
+│   ├── lexicon.py                    # 台灣讀音覆寫與語料校準讀音索引
+│   ├── data_prep.py                  # HuggingFace 繁中語料串流清洗與零洩漏切分
+│   ├── tokenizer.py                  # 字元級詞表與 uint16 binary packing
+│   ├── model.py                      # RimexLM (RMSNorm + RoPE + SwiGLU + GQA + KV Cache)
+│   ├── train.py / distill.py         # RTX 3070 BF16 預訓練與在線 KL 蒸餾
+│   ├── decoder.py / memory.py        # Python 參考解碼器與快層記憶
+│   ├── export.py                     # RMX1 (Q8_0/Q4_0) 與 RMXA (含 22k 冷僻字) 匯出器
+│   └── cli.py                        # Python 評測與終端機試打工具
+├── rust/                             # 零外部依賴純 Rust 核心與原生前端
+│   └── crates/
+│       ├── rimex-core/               # 推論引擎、AVX2/FMA 量化 GEMM、IME 狀態機、C ABI
+│       ├── rimex-cli/                # 原生 Linux CLI（verify / eval / type）
+│       └── rimex-win/                # 綠色免安裝 Windows GUI 前端（WH_KEYBOARD_LL + GDI + Tray）
+├── exports/                          # 量化模型 (.rmx)、assets.rmx 與 golden_vectors.json
+└── dist/rimex-win-portable/          # 可直接複製到 Windows 執行的完整綠色資料夾
+```
+
+---
+
+## 六、後續待辦與開源路線圖
+
+### 短期（日常手感打磨）
+- [ ] **Windows 候選框體驗微調**：Chrome / Electron / VS Code 游標位置優化（安全唯讀 UIA 支援）、字體與配色微調。
+- [ ] **中英無縫混打與模糊音**：支援無需切 `Shift` 的英文單字直出／補全，及可選台灣模糊音（`zh/z`、`ch/c`、`sh/s`、`en/eng`、`in/ing`）。
+- [ ] **錯題本收集與個人化離線微調**：於非無痕模式自動收集改選錯題（含 Backspace 撤回防污染），定期跑 10 秒離線 LoRA / 個人微調。
+
+### 中期（跨平台與開源發布）
+- [ ] **Linux Fcitx5 原生 Addon**：直接連結現有 `librimex_core.so` C ABI，並串接 `SurroundingText` 游標前文。
+- [ ] **GitHub 開源整理**：
+  - 補齊 `LICENSE`（GPL-3.0）與 `THIRD_PARTY_LICENSES.md`（標註公開語料與 Rime `essay.txt` LGPL-3.0 / `terra_pinyin` CC-BY-SA 3.0 授權）。
+  - 撰寫中英雙語 `README.md`、錄製打字 Demo GIF、整理 GitHub Actions 自動建置與 Release 打包（模型與 `assets.rmx` 透過 Release / HuggingFace 發布）。
+- [ ] **macOS（InputMethodKit）與 iOS 延伸**：沿用同一顆 `rimex-core` Rust 靜態庫。

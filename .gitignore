@@ -1,0 +1,45 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Datasets, checkpoints, binary exports & release packages
+data/
+data_v2/
+checkpoints/
+exports/
+dist/
+logs/
+
+# Rust build artifacts
+rust/target/
+
+# Model weights, binaries & runtime user data (privacy)
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.rmx
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+user_memory.tsv
+user_memory.json
+rimex_crash.log
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
