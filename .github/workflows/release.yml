@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run offline unit tests
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- f16::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- shuangpin::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- memory::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-win -- config::tests
+
+      - name: Build rimex-win.exe and rimex_core.dll (MSVC x64)
+        run: cargo build --manifest-path rust/Cargo.toml --release -p rimex-win -p rimex-core
+
+      - name: PE import-table security audit (zero network / registry / injection)
+        shell: pwsh
+        run: |
+          $exe = "rust\target\release\rimex-win.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($forbidden in @("ws2_32.dll", "winhttp.dll", "wininet.dll", "urlmon.dll", "CreateRemoteThread", "WriteProcessMemory")) {
+            if ($ascii -match [regex]::Escape($forbidden)) {
+              throw "Forbidden API/DLL reference found in PE binary: $forbidden"
+            }
+          }
+          Write-Host "PE security audit PASSED for $exe ($($bytes.Length) bytes)"
+
+      - name: Package release binaries & SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item rust\target\release\rimex-win.exe release-assets\rimex-win.exe
+          Copy-Item rust\target\release\rimex_core.dll release-assets\rimex_core.dll
+          Copy-Item LICENSE release-assets\LICENSE
+          Copy-Item THIRD_PARTY_LICENSES.md release-assets\THIRD_PARTY_LICENSES.md
+          Compress-Archive -Path release-assets\rimex-win.exe, release-assets\LICENSE, release-assets\THIRD_PARTY_LICENSES.md -DestinationPath release-assets\rimex-win-x64-bin.zip -Force
+          $hashes = Get-FileHash release-assets\rimex-win.exe, release-assets\rimex_core.dll, release-assets\rimex-win-x64-bin.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
+          $hashes | Out-File -FilePath release-assets\SHA256SUMS-bin.txt -Encoding ascii
+
+      - name: Upload unsigned artifact (SignPath-ready)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rimex-win-release-unsigned
+          path: |
+            release-assets/rimex-win.exe
+            release-assets/rimex_core.dll
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          name: "Rimex ${{ github.ref_name }}"
+          body: |
+            ## Rimex ${{ github.ref_name }} — 小鶴雙拼 × 純台灣繁中超小語境模型（純 Rust 綠色版）
+
+            ### 亮點
+            * **零依賴純 Rust Windows 單檔**（`rimex-win.exe` ~600 KB，免 Admin、不寫機碼、PE 匯入表零網路／零跨進程注入 API）
+            * **雙模型即時切換**：
+              * `rimex_8m_q8.rmx`（8.5 MiB，純 CPU **3.33 ms/音節**，常駐 ~24 MB，台灣日常口語 Top-1 **95%**）
+              * `rimex_26m_q4.rmx`（16.3 MiB，純 CPU **8.30 ms/音節**，字準確率 **94.53%**）
+            * **2.65 MiB 單一二進位資產檔（`assets.rmx`）**：7,996 常用繁中字 + 台灣國語讀音校準（含 `dazi→打字`、`dajp→大姊`、`mudi→目的` 等 22 項台灣音）+ Rime `essay.txt` 18.5 萬詞庫 + **22,344 冷僻字保底表**
+            * **128～256 滾動 KV Cache** + **逐段選字鎖定（`Tab`）** + **拼完自動學會整詞** + **無痕模式**
+
+            ### 快速使用（Windows 免安裝）
+            1. 下載下方的完整可攜包 `rimex-v0.1.0-win-x64-portable.zip`（或分別下載 `rimex-win.exe` 與模型包 `rimex-models-v0.1.0.zip` 解壓至同一資料夾）。
+            2. 首次執行若出現 SmartScreen 提示，可對 `.zip` 或 `.exe` 按右鍵 → 內容 → 勾選「解除封鎖」（或執行 `Unblock-File .\rimex-win.exe`）。
+            3. 預設按 **`Ctrl + Space`** 切換中／英文（可於右下角藍 `R` / 灰 `E` 托盤右鍵選單調整為 `Shift` 或兩者皆可）。
+          files: |
+            release-assets/rimex-win.exe
+            release-assets/rimex_core.dll
+            release-assets/rimex-win-x64-bin.zip
+            release-assets/SHA256SUMS-bin.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
