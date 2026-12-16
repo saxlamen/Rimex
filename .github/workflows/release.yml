@@ -88,20 +88,28 @@ jobs:
           generate_release_notes: true
           name: "Rimex ${{ github.ref_name }}"
           body: |
-            ## Rimex ${{ github.ref_name }} — 小鶴雙拼 × 純台灣繁中超小語境模型（純 Rust 綠色版）
+            ## Rimex ${{ github.ref_name }}
 
-            ### 亮點
-            * **零依賴純 Rust Windows 單檔**（`rimex-win.exe` ~600 KB，免 Admin、不寫機碼、PE 匯入表零網路／零跨進程注入 API）
-            * **雙模型即時切換**：
-              * `rimex_8m_q8.rmx`（8.5 MiB，純 CPU **3.33 ms/音節**，常駐 ~24 MB，台灣日常口語 Top-1 **95%**）
-              * `rimex_26m_q4.rmx`（16.3 MiB，純 CPU **8.30 ms/音節**，字準確率 **94.53%**）
-            * **2.65 MiB 單一二進位資產檔（`assets.rmx`）**：7,996 常用繁中字 + 台灣國語讀音校準（含 `dazi→打字`、`dajp→大姊`、`mudi→目的` 等 22 項台灣音）+ Rime `essay.txt` 18.5 萬詞庫 + **22,344 冷僻字保底表**
-            * **128～256 滾動 KV Cache** + **逐段選字鎖定（`Tab`）** + **拼完自動學會整詞** + **無痕模式**
+            **小鶴雙拼 × 純台灣繁中超小語境模型（純 Rust 綠色免安裝版）**  
+            *A lightweight, 100% offline, zero-dependency pure-Rust Xiaohe Shuangpin Traditional Chinese (`zh-TW`) IME.*
 
-            ### 快速使用（Windows 免安裝）
-            1. 下載下方的完整可攜包 `rimex-${{ github.ref_name }}-win-x64-portable.zip` 解壓至任意使用者資料夾，雙擊 `rimex-win.exe` 即可使用。
-            2. 首次執行若出現 SmartScreen 提示，可對 `.zip` 或 `.exe` 按右鍵 → 內容 → 勾選「解除封鎖」（或執行 `Unblock-File .\rimex-win.exe`）。
-            3. 預設按 **`Ctrl + Space`** 切換中／英文（可於右下角藍 `R` / 灰 `E` 托盤右鍵選單調整為 `Shift` 或兩者皆可）。
+            ### 主要特色 / Highlights
+            * **極致輕量、純離線免安裝**：單一 Windows x64 執行檔（`rimex-win.exe`，約 600 KB），免管理員權限、不寫入系統登錄檔、零第三方依賴、零網路權限與零跨行程 DLL 注入。
+            * **內附雙模型即時切換**（右下角系統匣右鍵即可熱切換）：
+              * `rimex_8m_q8.rmx`（8.5 MiB，預設）— 極速低延遲（~3.3 ms/音節，常駐 ~24 MB RAM）
+              * `rimex_26m_q4.rmx`（16.3 MiB）— 更高整句準確率（~8.3 ms/音節，常駐 ~41 MB RAM）
+            * **純台灣口語語境與字詞支援**：128～256 字滾動上下文、台灣習慣讀音與用字偏好、逐段選字鎖定（`Tab`）＋自動記憶新詞、支援 22,344 個冷僻字翻頁輸入，並提供「無痕模式（不寫入硬碟）」。
+
+            ### 快速開始 / Quick Start (Windows x64)
+            1. 下載下方 `rimex-${{ github.ref_name }}-win-x64-portable.zip` 並解壓縮至任意資料夾。
+            2. 首次執行若出現 Windows SmartScreen 提示，請對 `.zip` 或 `rimex-win.exe` 按右鍵 → **內容** → 勾選 **解除封鎖**（或於 PowerShell 執行 `Unblock-File .\rimex-win.exe`）。
+            3. 雙擊 `rimex-win.exe` 即可開始打字：
+               * **`Ctrl + Space`**：切換中／英文模式（托盤藍 `R` = 中文、灰 `E` = 英文，右鍵可改為 `Shift` 或兩者皆可）
+               * **`Space` / `1`–`5`**：上屏候選字詞｜**`Enter`**：組字中直出英文原碼
+               * **`Tab`**：逐段鎖定選字（適合人名／專有名詞，拼過一次即自動記住）
+               * **`↑` / `↓` / `PgUp` / `PgDn`**：翻頁（單音節往後翻含全部冷僻字）
+
+            > 完整基準測試、架構說明與隱私政策請見 [README](https://github.com/saxlamen/rimex#readme)。
           files: |
             release-assets/rimex-${{ github.ref_name }}-win-x64-portable.zip
             release-assets/SHA256SUMS.txt
