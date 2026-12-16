@@ -3,6 +3,8 @@
 **小鶴雙拼 × 純台灣繁中超小語境模型（Tiny LM）的零依賴純 Rust 自適應輸入法**  
 *A zero-dependency, pure-Rust Xiaohe Shuangpin IME powered by a distilled 8.3M / 26.6M native Taiwan Traditional Chinese (`zh-TW`) Causal LM.*
 
+![Rimex Windows 實機長句盲打展示（26 鍵 13 字一次首選命中）](docs/demo.jpg)
+
 ---
 
 ## 核心特色
