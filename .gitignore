@@ -8,11 +8,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Datasets, checkpoints, binary exports & release packages
+# Datasets, checkpoints, temporary exports & local release packages
 data/
 data_v2/
 checkpoints/
-exports/
 dist/
 logs/
 
@@ -25,6 +24,12 @@ rust/target/
 *.safetensors
 *.bin
 *.rmx
+exports/*
+!exports/assets.rmx
+!exports/rimex_8m_q8.rmx
+!exports/rimex_26m_q4.rmx
+!exports/golden_vectors.json
+!exports/quant_eval_results.json
 *.exe
 *.dll
 *.so

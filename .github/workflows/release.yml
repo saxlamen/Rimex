@@ -19,12 +19,8 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run offline unit tests
-        run: |
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- f16::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- shuangpin::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- memory::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-win -- config::tests
+      - name: Run full Rust workspace tests (with bundled 8M Q8 model & assets)
+        run: cargo test --manifest-path rust/Cargo.toml --release --workspace
 
       - name: Build rimex-win.exe and rimex_core.dll (MSVC x64)
         run: cargo build --manifest-path rust/Cargo.toml --release -p rimex-win -p rimex-core
@@ -42,18 +38,39 @@ jobs:
           }
           Write-Host "PE security audit PASSED for $exe ($($bytes.Length) bytes)"
 
-      - name: Package release binaries & SHA256SUMS
+      - name: Package complete portable Windows release & SHA256SUMS
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          New-Item -ItemType Directory -Force -Path portable-pkg | Out-Null
+          Copy-Item rust\target\release\rimex-win.exe portable-pkg\rimex-win.exe
+          Copy-Item exports\assets.rmx portable-pkg\assets.rmx
+          Copy-Item exports\rimex_8m_q8.rmx portable-pkg\rimex_8m_q8.rmx
+          Copy-Item exports\rimex_26m_q4.rmx portable-pkg\rimex_26m_q4.rmx
+          Copy-Item LICENSE portable-pkg\LICENSE
+          Copy-Item THIRD_PARTY_LICENSES.md portable-pkg\THIRD_PARTY_LICENSES.md
+          @"
+          # Rimex Portable Configuration (Zero-Admin / No Registry)
+          model=rimex_8m_q8.rmx
+          assets=assets.rmx
+          threads=4
+          beam_size=12
+          incognito=0
+          typo_tolerance=0
+          toggle_key=ctrl_space
+          pref=喔:1.5,哦:-1.5,欸:1.5,誒:-2.0,臺:-1.5,裏:-2.0,着:-2.0
+          theme=dark
+          "@ | Out-File -FilePath portable-pkg\rimex.ini -Encoding utf8
+
+          $zipName = "rimex-$tag-win-x64-portable.zip"
+          Compress-Archive -Path portable-pkg\* -DestinationPath "release-assets\$zipName" -Force
           Copy-Item rust\target\release\rimex-win.exe release-assets\rimex-win.exe
           Copy-Item rust\target\release\rimex_core.dll release-assets\rimex_core.dll
-          Copy-Item LICENSE release-assets\LICENSE
-          Copy-Item THIRD_PARTY_LICENSES.md release-assets\THIRD_PARTY_LICENSES.md
-          Compress-Archive -Path release-assets\rimex-win.exe, release-assets\LICENSE, release-assets\THIRD_PARTY_LICENSES.md -DestinationPath release-assets\rimex-win-x64-bin.zip -Force
-          $hashes = Get-FileHash release-assets\rimex-win.exe, release-assets\rimex_core.dll, release-assets\rimex-win-x64-bin.zip -Algorithm SHA256 |
+
+          $hashes = Get-FileHash "release-assets\$zipName", release-assets\rimex-win.exe, release-assets\rimex_core.dll -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
-          $hashes | Out-File -FilePath release-assets\SHA256SUMS-bin.txt -Encoding ascii
+          $hashes | Out-File -FilePath release-assets\SHA256SUMS.txt -Encoding ascii
 
       - name: Upload unsigned artifact (SignPath-ready)
         uses: actions/upload-artifact@v4
@@ -85,9 +102,9 @@ jobs:
             2. 首次執行若出現 SmartScreen 提示，可對 `.zip` 或 `.exe` 按右鍵 → 內容 → 勾選「解除封鎖」（或執行 `Unblock-File .\rimex-win.exe`）。
             3. 預設按 **`Ctrl + Space`** 切換中／英文（可於右下角藍 `R` / 灰 `E` 托盤右鍵選單調整為 `Shift` 或兩者皆可）。
           files: |
+            release-assets/rimex-${{ github.ref_name }}-win-x64-portable.zip
             release-assets/rimex-win.exe
             release-assets/rimex_core.dll
-            release-assets/rimex-win-x64-bin.zip
-            release-assets/SHA256SUMS-bin.txt
+            release-assets/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

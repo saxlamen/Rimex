@@ -1,0 +1,44 @@
+[
+  {
+    "model": "8.3M_GQA",
+    "quant": "FP32",
+    "char_acc": 0.9336,
+    "top1_acc": 0.635,
+    "top5_acc": 0.755
+  },
+  {
+    "model": "8.3M_GQA",
+    "quant": "Q8_0",
+    "char_acc": 0.9341,
+    "top1_acc": 0.635,
+    "top5_acc": 0.75
+  },
+  {
+    "model": "8.3M_GQA",
+    "quant": "Q4_0",
+    "char_acc": 0.9304,
+    "top1_acc": 0.62,
+    "top5_acc": 0.73
+  },
+  {
+    "model": "26.6M_Teacher",
+    "quant": "FP32",
+    "char_acc": 0.9476,
+    "top1_acc": 0.695,
+    "top5_acc": 0.8
+  },
+  {
+    "model": "26.6M_Teacher",
+    "quant": "Q8_0",
+    "char_acc": 0.9472,
+    "top1_acc": 0.695,
+    "top5_acc": 0.8
+  },
+  {
+    "model": "26.6M_Teacher",
+    "quant": "Q4_0",
+    "char_acc": 0.9453,
+    "top1_acc": 0.68,
+    "top5_acc": 0.795
+  }
+]

@@ -25,12 +25,8 @@ jobs:
       - name: Build zero-dependency rimex-core & rimex-cli
         run: cargo build --manifest-path rust/Cargo.toml --release -p rimex-core -p rimex-cli
 
-      - name: Run offline unit tests (no model files required)
-        run: |
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- f16::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- shuangpin::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- memory::tests
-          cargo test --manifest-path rust/Cargo.toml --release -p rimex-win -- config::tests
+      - name: Run full Rust workspace tests (with bundled 8M Q8 model & assets)
+        run: cargo test --manifest-path rust/Cargo.toml --release --workspace
 
   build-windows-portable:
     name: Build Portable Windows x64 (MSVC)
