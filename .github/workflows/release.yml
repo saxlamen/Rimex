@@ -50,6 +50,7 @@ jobs:
           Copy-Item exports\rimex_26m_q4.rmx portable-pkg\rimex_26m_q4.rmx
           Copy-Item LICENSE portable-pkg\LICENSE
           Copy-Item THIRD_PARTY_LICENSES.md portable-pkg\THIRD_PARTY_LICENSES.md
+          Copy-Item README.md portable-pkg\README.md
           @"
           # Rimex Portable Configuration (Zero-Admin / No Registry)
           model=rimex_8m_q8.rmx
@@ -68,7 +69,7 @@ jobs:
           Copy-Item rust\target\release\rimex-win.exe release-assets\rimex-win.exe
           Copy-Item rust\target\release\rimex_core.dll release-assets\rimex_core.dll
 
-          $hashes = Get-FileHash "release-assets\$zipName", release-assets\rimex-win.exe, release-assets\rimex_core.dll -Algorithm SHA256 |
+          $hashes = Get-FileHash "release-assets\$zipName" -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
           $hashes | Out-File -FilePath release-assets\SHA256SUMS.txt -Encoding ascii
 
@@ -98,13 +99,11 @@ jobs:
             * **128～256 滾動 KV Cache** + **逐段選字鎖定（`Tab`）** + **拼完自動學會整詞** + **無痕模式**
 
             ### 快速使用（Windows 免安裝）
-            1. 下載下方的完整可攜包 `rimex-v0.1.0-win-x64-portable.zip`（或分別下載 `rimex-win.exe` 與模型包 `rimex-models-v0.1.0.zip` 解壓至同一資料夾）。
+            1. 下載下方的完整可攜包 `rimex-${{ github.ref_name }}-win-x64-portable.zip` 解壓至任意使用者資料夾，雙擊 `rimex-win.exe` 即可使用。
             2. 首次執行若出現 SmartScreen 提示，可對 `.zip` 或 `.exe` 按右鍵 → 內容 → 勾選「解除封鎖」（或執行 `Unblock-File .\rimex-win.exe`）。
             3. 預設按 **`Ctrl + Space`** 切換中／英文（可於右下角藍 `R` / 灰 `E` 托盤右鍵選單調整為 `Shift` 或兩者皆可）。
           files: |
             release-assets/rimex-${{ github.ref_name }}-win-x64-portable.zip
-            release-assets/rimex-win.exe
-            release-assets/rimex_core.dll
             release-assets/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
