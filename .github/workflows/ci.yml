@@ -1,0 +1,75 @@
+name: CI & Windows Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-linux-test:
+    name: Rust Core & Win Logic Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build zero-dependency rimex-core & rimex-cli
+        run: cargo build --manifest-path rust/Cargo.toml --release -p rimex-core -p rimex-cli
+
+      - name: Run offline unit tests (no model files required)
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- f16::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- shuangpin::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-core -- memory::tests
+          cargo test --manifest-path rust/Cargo.toml --release -p rimex-win -- config::tests
+
+  build-windows-portable:
+    name: Build Portable Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rimex-win.exe and rimex_core.dll
+        run: cargo build --manifest-path rust/Cargo.toml --release -p rimex-win -p rimex-core
+
+      - name: Verify PE import table (zero network / registry / injection APIs)
+        shell: pwsh
+        run: |
+          $exe = "rust\target\release\rimex-win.exe"
+          if (!(Test-Path $exe)) { throw "Missing $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($forbidden in @("ws2_32.dll", "winhttp.dll", "wininet.dll", "urlmon.dll", "CreateRemoteThread", "WriteProcessMemory")) {
+            if ($ascii -match [regex]::Escape($forbidden)) {
+              throw "Forbidden API/DLL reference found in PE binary: $forbidden"
+            }
+          }
+          Write-Host "PE security audit PASSED for $exe ($($bytes.Length) bytes)"
+
+      - name: Stage unsigned artifacts (SignPath-ready)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-ci | Out-Null
+          Copy-Item rust\target\release\rimex-win.exe dist-ci\rimex-win.exe
+          Copy-Item rust\target\release\rimex_core.dll dist-ci\rimex_core.dll
+          Get-FileHash dist-ci\* -Algorithm SHA256 | Format-Table -AutoSize
+
+      - name: Upload unsigned Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rimex-win-unsigned-x64
+          path: dist-ci/
+          if-no-files-found: error

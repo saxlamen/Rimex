@@ -114,6 +114,14 @@ uv venv --python 3.12 && uv pip install -e .
 
 ---
 
+## Code Signing & Privacy Policy
+
+* **Code Signing Policy**: Free code signing for official Windows release binaries is provided by [SignPath.io](https://signpath.io/), using a certificate issued by the [SignPath Foundation](https://signpath.org/). All official binaries are built transparently from this repository on GitHub-hosted `windows-latest` runners via [.github/workflows/ci.yml](.github/workflows/ci.yml).
+  * **Team Roles**: Maintainer / Committer / Approver — Sax Liao (`@saxlamen`).
+* **Privacy Policy**: Rimex runs **100% locally and offline**. The Windows executable (`rimex-win.exe`) has zero third-party crate dependencies and zero network library imports (`ws2_32.dll`, `winhttp.dll`, `wininet.dll` are absent from the PE import table). This program will **not** transfer any keystrokes, text, or telemetry to any networked system. Optional local phrase learning (`user_memory.tsv`) is stored strictly inside the portable folder and can be completely disabled via **Incognito Mode (`incognito=1`)**.
+
+---
+
 ## 授權條款
 
 * 本專案所有原始碼採用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 釋出。
