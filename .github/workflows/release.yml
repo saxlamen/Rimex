@@ -55,10 +55,13 @@ jobs:
           # Rimex Portable Configuration (Zero-Admin / No Registry)
           model=rimex_8m_q8.rmx
           assets=assets.rmx
+          scheme=xiaohe
           threads=4
           beam_size=12
           incognito=0
           typo_tolerance=0
+          start_in_english=1
+          auto_space_en=1
           toggle_key=ctrl_space
           pref=喔:1.5,哦:-1.5,欸:1.5,誒:-2.0,臺:-1.5,裏:-2.0,着:-2.0
           theme=dark
@@ -90,24 +93,20 @@ jobs:
           body: |
             ## Rimex ${{ github.ref_name }}
 
-            **小鶴雙拼 × 純台灣繁中超小語境模型（純 Rust 綠色免安裝版）**  
-            *A lightweight, 100% offline, zero-dependency pure-Rust Xiaohe Shuangpin Traditional Chinese (`zh-TW`) IME.*
+            **專為繁體中文（台灣口語）打造的超輕量離線 AI 語境選字輸入法（支援 注音 / 全拼 / 小鶴雙拼 ＋ 中英混打）**  
+            *A lightweight, 100% offline, zero-dependency pure-Rust Traditional Chinese (`zh-TW`) AI IME supporting Zhuyin (注音), Quanpin (全拼), and Xiaohe Shuangpin (小鶴雙拼).*
 
             ### 主要特色 / Highlights
-            * **極致輕量、純離線免安裝**：單一 Windows x64 執行檔（`rimex-win.exe`，約 600 KB），免管理員權限、不寫入系統登錄檔、零第三方依賴、零網路權限與零跨行程 DLL 注入。
-            * **內附雙模型即時切換**（右下角系統匣右鍵即可熱切換）：
-              * `rimex_8m_q8.rmx`（8.5 MiB，預設）— 極速低延遲（~3.3 ms/音節，常駐 ~24 MB RAM）
-              * `rimex_26m_q4.rmx`（16.3 MiB）— 更高整句準確率（~8.3 ms/音節，常駐 ~41 MB RAM）
-            * **純台灣口語語境與字詞支援**：128～256 字滾動上下文、台灣習慣讀音與用字偏好、逐段選字鎖定（`Tab`）＋自動記憶新詞、支援 22,344 個冷僻字翻頁輸入，並提供「無痕模式（不寫入硬碟）」。
+            * **原生台灣繁中 AI 語境選字**：204 萬句純台灣語料重訓 26.5M 老師與 8.3M 蒸餾模型，支援 **128～256 字滾動上下文**（帶聲調注音實測字準確率 **98.10%**、有前文整句 Top-1 **90.20%**、純 CPU 低至 **2.88 ms/音節**）。
+            * **三種輸入方案一鍵切換**：右下角托盤右鍵即可在 **注音（帶聲調）**、**全拼**、**小鶴雙拼** 之間即時切換，並支援 `8M Q8`（極速 8.4 MiB）與 `26M Q4`（精準 16.2 MiB）雙模型熱切換。
+            * **無感中英混打三招**：非法中文音節自動英文首選（按 `Space` 直出 `Rust` / `Docker` / `API`）、內建 8,000 工程＋日常英文詞表與大小寫補全、選配 **中英自動補空白**（`auto_space_en=1`）。
+            * **極致輕量、免 Admin、企業資安友善**：單一純 Rust Windows x64 執行檔（約 764 KB），零外部套件、不寫機碼、PE 匯入表零網路 DLL 與零跨行程 DLL 注入；支援長句自動直排候選框、啟動預設英文模式、無痕模式、逐段選字（`Tab`）與 22,557 冷僻字保底。
 
             ### 快速開始 / Quick Start (Windows x64)
             1. 下載下方 `rimex-${{ github.ref_name }}-win-x64-portable.zip` 並解壓縮至任意資料夾。
             2. 首次執行若出現 Windows SmartScreen 提示，請對 `.zip` 或 `rimex-win.exe` 按右鍵 → **內容** → 勾選 **解除封鎖**（或於 PowerShell 執行 `Unblock-File .\rimex-win.exe`）。
-            3. 雙擊 `rimex-win.exe` 即可開始打字：
-               * **`Ctrl + Space`**：切換中／英文模式（托盤藍 `R` = 中文、灰 `E` = 英文，右鍵可改為 `Shift` 或兩者皆可）
-               * **`Space` / `1`–`5`**：上屏候選字詞｜**`Enter`**：組字中直出英文原碼
-               * **`Tab`**：逐段鎖定選字（適合人名／專有名詞，拼過一次即自動記住）
-               * **`↑` / `↓` / `PgUp` / `PgDn`**：翻頁（單音節往後翻含全部冷僻字）
+            3. 雙擊 `rimex-win.exe` 即可開始使用（啟動預設停在英文模式、托盤亮灰 `E`，按 **`Ctrl + Space`** 切換中文藍 `R`；托盤右鍵可切換 **注音 / 全拼 / 小鶴雙拼** 與模型）。
+            4. **開機自動啟動**：按 `Win + R` 輸入 `shell:startup`，將 `rimex-win.exe` 右鍵拖入建立捷徑即可（免管理員權限、不寫機碼）。
 
             > 完整基準測試、架構說明與隱私政策請見 [README](https://github.com/saxlamen/rimex#readme)。
           files: |

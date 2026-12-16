@@ -38,12 +38,14 @@ mod win_app {
     use rimex_core::format::{RmxAssets, RmxModelWeights};
     use rimex_core::memory::FastMemory;
     use rimex_core::model::RimexEngine;
+    use rimex_core::schemes::InputScheme;
     use rimex_core::session::{ImeSession, KEY_SHIFT_L};
 
     use crate::config::{RimexConfig, ToggleKey};
     use crate::key_logic::{handle_key_event, HookAction, ShiftTapDetector};
     use crate::tray::{
         discover_models, show_context_menu, TrayIcon, IDM_CLEAR_CTX, IDM_EXIT, IDM_MODEL_BASE,
+        IDM_SCHEME_QUANPIN, IDM_SCHEME_XIAOHE, IDM_SCHEME_ZHUYIN, IDM_TOGGLE_AUTO_SPACE,
         IDM_TOGGLE_INCOGNITO, IDM_TOGGLE_KEY_BOTH, IDM_TOGGLE_KEY_CTRL_SPACE,
         IDM_TOGGLE_KEY_SHIFT, IDM_TOGGLE_MODE, IDM_TOGGLE_THEME, IDM_TOGGLE_TYPO,
         WM_TRAY_CALLBACK,
@@ -90,6 +92,9 @@ mod win_app {
         let memory = FastMemory::new(Some(mem_path), cfg.incognito);
         let mut ime = ImeSession::new(rolling, memory, cfg.beam_size);
         ime.typo_tolerance = cfg.typo_tolerance;
+        ime.ascii_mode = cfg.start_in_english;
+        ime.scheme = cfg.scheme;
+        ime.auto_space_en = cfg.auto_space_en;
         Ok(ime)
     }
 
@@ -102,20 +107,36 @@ mod win_app {
             .update_from(&ctx, &status, dark, &st.cfg.model);
     }
 
+    fn scheme_short(s: InputScheme) -> &'static str {
+        match s {
+            InputScheme::Xiaohe => "小鶴",
+            InputScheme::Zhuyin => "注音",
+            InputScheme::Quanpin => "全拼",
+        }
+    }
+
     fn format_tray_tip(st: &AppState) -> String {
         let status = st.ime.get_status();
         let mode_s = if status.ascii_mode { "英" } else { "中" };
         let inc_s = if status.incognito { " [無痕]" } else { "" };
-        format!("Rimex [{mode_s}]{inc_s} - {}", st.cfg.model)
+        format!(
+            "Rimex [{mode_s}|{}]{inc_s} - {}",
+            scheme_short(status.scheme),
+            st.cfg.model
+        )
     }
 
     fn switch_model(st: &mut AppState, model_name: &str) {
         let prev_ascii = st.ime.ascii_mode;
+        let prev_scheme = st.ime.scheme;
+        let prev_auto_space = st.ime.auto_space_en;
         st.ime.clear_composition();
         let mut next_cfg = st.cfg.clone();
         next_cfg.model = model_name.to_string();
         if let Ok(mut new_ime) = build_ime_session(&st.exe_dir, &next_cfg, &st.assets) {
             new_ime.ascii_mode = prev_ascii;
+            new_ime.scheme = prev_scheme;
+            new_ime.auto_space_en = prev_auto_space;
             st.ime = new_ime;
             st.cfg = next_cfg;
             st.cfg.save(&st.ini_path);
@@ -297,6 +318,8 @@ mod win_app {
                             borrow.as_ref().map(|st| {
                                 (
                                     st.ime.ascii_mode,
+                                    st.ime.scheme,
+                                    st.ime.auto_space_en,
                                     st.ime.typo_tolerance,
                                     st.ime.memory.incognito,
                                     st.cfg.theme == "dark",
@@ -306,8 +329,8 @@ mod win_app {
                                 )
                             })
                         });
-                        if let Some((ascii, typo, incog, dark, tk, model, avail)) = menu_snap {
-                            show_context_menu(hwnd, ascii, typo, incog, dark, tk, &model, &avail);
+                        if let Some((ascii, scheme, auto_sp, typo, incog, dark, tk, model, avail)) = menu_snap {
+                            show_context_menu(hwnd, ascii, scheme, auto_sp, typo, incog, dark, tk, &model, &avail);
                         }
                     } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                         let pending = APP.with(|cell| {
@@ -347,6 +370,33 @@ mod win_app {
                                 st.ime.process_key(KEY_SHIFT_L, 0);
                                 pending_commit = st.ime.take_commit();
                                 sync_ui_state(st);
+                                should_refresh = true;
+                            }
+                            IDM_SCHEME_ZHUYIN => {
+                                st.ime.set_scheme(InputScheme::Zhuyin);
+                                st.cfg.scheme = InputScheme::Zhuyin;
+                                st.cfg.save(&st.ini_path);
+                                sync_ui_state(st);
+                                should_refresh = true;
+                            }
+                            IDM_SCHEME_XIAOHE => {
+                                st.ime.set_scheme(InputScheme::Xiaohe);
+                                st.cfg.scheme = InputScheme::Xiaohe;
+                                st.cfg.save(&st.ini_path);
+                                sync_ui_state(st);
+                                should_refresh = true;
+                            }
+                            IDM_SCHEME_QUANPIN => {
+                                st.ime.set_scheme(InputScheme::Quanpin);
+                                st.cfg.scheme = InputScheme::Quanpin;
+                                st.cfg.save(&st.ini_path);
+                                sync_ui_state(st);
+                                should_refresh = true;
+                            }
+                            IDM_TOGGLE_AUTO_SPACE => {
+                                st.ime.auto_space_en = !st.ime.auto_space_en;
+                                st.cfg.auto_space_en = st.ime.auto_space_en;
+                                st.cfg.save(&st.ini_path);
                                 should_refresh = true;
                             }
                             IDM_TOGGLE_KEY_SHIFT => {
@@ -478,10 +528,12 @@ mod win_app {
 
         let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
         let ui = CandidateWindow::create(hinst, wnd_proc)?;
+        let init_mode = if cfg.start_in_english { "英" } else { "中" };
         let tray = Some(TrayIcon::create(
             hinst,
             ui.hwnd,
-            &format!("Rimex [中] - {}", cfg.model),
+            &format!("Rimex [{init_mode}|{}] - {}", scheme_short(cfg.scheme), cfg.model),
+            cfg.start_in_english,
         ));
 
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hinst, 0) };

@@ -1,8 +1,10 @@
 //! OS-independent keyboard hook dispatch logic (fully unit-tested on Linux & Windows).
 
+use rimex_core::schemes::InputScheme;
 use rimex_core::session::{
-    ImeSession, KEY_BACKSPACE, KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RETURN, KEY_SHIFT_L,
-    KEY_TAB, MOD_SHIFT,
+    ImeSession, KEY_BACKSPACE, KEY_DOWN, KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RETURN,
+    KEY_SHIFT_L, KEY_TAB, KEY_UP, KEY_ZH_BANG, KEY_ZH_COLON, KEY_ZH_COMMA, KEY_ZH_PERIOD,
+    KEY_ZH_QUESTION, MOD_SHIFT,
 };
 
 use crate::config::ToggleKey;
@@ -26,6 +28,7 @@ pub const VK_OEM_COMMA: u32 = 0xBC;  // ',<'
 pub const VK_OEM_MINUS: u32 = 0xBD;  // '-_'
 pub const VK_OEM_PERIOD: u32 = 0xBE; // '.>'
 pub const VK_OEM_2: u32 = 0xBF;      // '/?'
+pub const VK_OEM_7: u32 = 0xDE;      // '\'"'
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookAction {
@@ -163,9 +166,9 @@ pub fn handle_key_event(
         return HookAction::pass();
     }
 
-    // Digits 1..=5 (or Shift+1 = '!')
+    // Shift+1 -> '！' (all schemes)
     if vk == 0x31 && shift_down {
-        if ime.process_key(b'!' as u32, 0) {
+        if ime.process_key(KEY_ZH_BANG, 0) {
             return HookAction::Consumed {
                 commit: ime.take_commit(),
                 refresh_ui: true,
@@ -173,8 +176,21 @@ pub fn handle_key_event(
         }
         return HookAction::pass();
     }
-    if !shift_down && (0x31..=0x35).contains(&vk) {
-        if ime.is_composing() && ime.process_key(vk, 0) {
+
+    // Digits 0..=9:
+    // - In Zhuyin when not in candidate-selection mode, digits 0..=9 are Bopomofo consonants/finals/tones.
+    // - Otherwise, digits 1..=5 select candidates while composing.
+    if !shift_down && (0x30..=0x39).contains(&vk) {
+        if ime.scheme == InputScheme::Zhuyin && !ime.selecting_candidates {
+            if ime.process_key(vk, 0) {
+                return HookAction::Consumed {
+                    commit: ime.take_commit(),
+                    refresh_ui: true,
+                };
+            }
+            return HookAction::pass();
+        }
+        if (0x31..=0x35).contains(&vk) && ime.is_composing() && ime.process_key(vk, 0) {
             return HookAction::Consumed {
                 commit: ime.take_commit(),
                 refresh_ui: true,
@@ -236,8 +252,30 @@ pub fn handle_key_event(
         return HookAction::pass();
     }
 
-    // Pagination: Up / Down arrows, PageUp / PageDown, '-' / '='
-    if !shift_down && (vk == VK_PRIOR || vk == VK_OEM_MINUS || vk == VK_UP) {
+    // Up / Down arrows:
+    // - In Zhuyin: Down enters candidate selection (or pages down); Up exits selection (or pages up).
+    // - In Xiaohe/Quanpin: Up/Down paginate candidates.
+    if !shift_down && vk == VK_UP {
+        if ime.is_composing() && ime.process_key(KEY_UP, 0) {
+            return HookAction::Consumed {
+                commit: None,
+                refresh_ui: true,
+            };
+        }
+        return HookAction::pass();
+    }
+    if !shift_down && vk == VK_DOWN {
+        if ime.is_composing() && ime.process_key(KEY_DOWN, 0) {
+            return HookAction::Consumed {
+                commit: None,
+                refresh_ui: true,
+            };
+        }
+        return HookAction::pass();
+    }
+
+    // Pagination: PageUp / PageDown, and '-' / '=' (when not Bopomofo 'ㄦ')
+    if !shift_down && vk == VK_PRIOR {
         if ime.is_composing() && ime.process_key(KEY_PAGE_UP, 0) {
             return HookAction::Consumed {
                 commit: None,
@@ -246,7 +284,34 @@ pub fn handle_key_event(
         }
         return HookAction::pass();
     }
-    if !shift_down && (vk == VK_NEXT || vk == VK_OEM_PLUS || vk == VK_DOWN) {
+    if !shift_down && vk == VK_NEXT {
+        if ime.is_composing() && ime.process_key(KEY_PAGE_DOWN, 0) {
+            return HookAction::Consumed {
+                commit: None,
+                refresh_ui: true,
+            };
+        }
+        return HookAction::pass();
+    }
+    if !shift_down && vk == VK_OEM_MINUS {
+        if ime.scheme == InputScheme::Zhuyin && !ime.selecting_candidates {
+            if ime.process_key(b'-' as u32, 0) {
+                return HookAction::Consumed {
+                    commit: ime.take_commit(),
+                    refresh_ui: true,
+                };
+            }
+            return HookAction::pass();
+        }
+        if ime.is_composing() && ime.process_key(KEY_PAGE_UP, 0) {
+            return HookAction::Consumed {
+                commit: None,
+                refresh_ui: true,
+            };
+        }
+        return HookAction::pass();
+    }
+    if !shift_down && vk == VK_OEM_PLUS {
         if ime.is_composing() && ime.process_key(KEY_PAGE_DOWN, 0) {
             return HookAction::Consumed {
                 commit: None,
@@ -256,7 +321,42 @@ pub fn handle_key_event(
         return HookAction::pass();
     }
 
-    // Full-width Chinese punctuation: , . ? ; :
+    // Quanpin syllable separator `'`
+    if ime.scheme == InputScheme::Quanpin && !shift_down && vk == VK_OEM_7 && ime.is_composing() {
+        if ime.process_key(b'\'' as u32, 0) {
+            return HookAction::Consumed {
+                commit: ime.take_commit(),
+                refresh_ui: true,
+            };
+        }
+        return HookAction::pass();
+    }
+
+    // Scheme-aware Bopomofo symbols vs full-width Chinese punctuation
+    if ime.scheme == InputScheme::Zhuyin {
+        let mapped_zy = match (vk, shift_down) {
+            (VK_OEM_COMMA, false) => Some(b',' as u32),
+            (VK_OEM_PERIOD, false) => Some(b'.' as u32),
+            (VK_OEM_2, false) => Some(b'/' as u32),
+            (VK_OEM_1, false) => Some(b';' as u32),
+            (VK_OEM_COMMA, true) => Some(KEY_ZH_COMMA),
+            (VK_OEM_PERIOD, true) => Some(KEY_ZH_PERIOD),
+            (VK_OEM_2, true) => Some(KEY_ZH_QUESTION),
+            (VK_OEM_1, true) => Some(KEY_ZH_COLON),
+            _ => None,
+        };
+        if let Some(k) = mapped_zy {
+            if ime.process_key(k, 0) {
+                return HookAction::Consumed {
+                    commit: ime.take_commit(),
+                    refresh_ui: true,
+                };
+            }
+        }
+        return HookAction::pass();
+    }
+
+    // Full-width Chinese punctuation for Xiaohe / Quanpin: , . ? ; :
     let punct_ascii = match (vk, shift_down) {
         (VK_OEM_COMMA, false) => Some(b','),
         (VK_OEM_PERIOD, false) => Some(b'.'),
@@ -432,5 +532,75 @@ mod tests {
         assert_eq!(type_and_commit(&mut ime, &mut tap, "IULI"), "處理");
         let _ = ime.reset_context();
         assert_eq!(type_and_commit(&mut ime, &mut tap, "VELI"), "這裡");
+    }
+
+    #[test]
+    fn test_zhuyin_quanpin_and_mixed_english_hook_dispatch() {
+        let mut ime = make_test_ime();
+        let mut tap = ShiftTapDetector::default();
+
+        // 1. Zhuyin digits + Down arrow candidate selection + Shift+, -> '，'
+        ime.set_scheme(InputScheme::Zhuyin);
+        for (vk, shift) in [
+            (b'S' as u32, false),
+            (b'U' as u32, false),
+            (b'3' as u32, false),
+            (b'C' as u32, false),
+            (b'L' as u32, false),
+            (b'3' as u32, false),
+        ] {
+            let a = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, vk, true, false, false, false, false, shift);
+            assert!(matches!(a, HookAction::Consumed { commit: None, refresh_ui: true }));
+        }
+        assert!(ime.is_composing());
+        assert!(!ime.selecting_candidates);
+        let dn = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, VK_DOWN, true, false, false, false, false, false);
+        assert_eq!(dn, HookAction::Consumed { commit: None, refresh_ui: true });
+        assert!(ime.selecting_candidates);
+        let pick1 = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, b'1' as u32, true, false, false, false, false, false);
+        assert_eq!(
+            pick1,
+            HookAction::Consumed {
+                commit: Some("你好".to_string()),
+                refresh_ui: true,
+            }
+        );
+
+        let zh_comma = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, VK_OEM_COMMA, true, false, false, false, false, true);
+        assert_eq!(
+            zh_comma,
+            HookAction::Consumed {
+                commit: Some("，".to_string()),
+                refresh_ui: true,
+            }
+        );
+
+        // 2. Quanpin + apostrophe separator (`xi'an` -> 西安) + Mixed-English (`rust` + Space -> ` Rust`)
+        let _ = ime.reset_context();
+        ime.set_scheme(InputScheme::Quanpin);
+        for vk in [b'X' as u32, b'I' as u32, VK_OEM_7, b'A' as u32, b'N' as u32] {
+            let a = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, vk, true, false, false, false, false, false);
+            assert!(matches!(a, HookAction::Consumed { commit: None, refresh_ui: true }));
+        }
+        let sp = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, VK_SPACE, true, false, false, false, false, false);
+        assert_eq!(
+            sp,
+            HookAction::Consumed {
+                commit: Some("西安".to_string()),
+                refresh_ui: true,
+            }
+        );
+
+        for &b in b"RUST" {
+            handle_key_event(&mut ime, &mut tap, ToggleKey::Both, b as u32, true, false, false, false, false, false);
+        }
+        let sp_en = handle_key_event(&mut ime, &mut tap, ToggleKey::Both, VK_SPACE, true, false, false, false, false, false);
+        assert_eq!(
+            sp_en,
+            HookAction::Consumed {
+                commit: Some(" Rust".to_string()),
+                refresh_ui: true,
+            }
+        );
     }
 }

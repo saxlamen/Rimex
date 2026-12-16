@@ -1,46 +1,9 @@
 //! Standard Xiaohe Shuangpin syllable validation and QWERTY typo expansion.
 
-const VALID_XIAOHE_CODES: [&str; 405] = [
-    "aa", "ah", "ai", "an", "ao",
-    "ba", "bd", "bf", "bg", "bh", "bi", "bj", "bk", "bm", "bn", "bo", "bp", "bu",
-    "ca", "cc", "cd", "cf", "cg", "ch", "ci", "cj", "co", "cr", "cs", "cu", "cv", "cy", "cz",
-    "da", "dc", "dd", "de", "df", "dg", "dh", "di", "dj", "dk", "dm", "dn", "do", "dp", "dq", "dr", "ds", "du", "dv", "dw", "dx", "dy", "dz",
-    "ee", "eg", "ei", "en", "er",
-    "fa", "ff", "fg", "fh", "fj", "fo", "fu", "fw", "fz",
-    "ga", "gc", "gd", "ge", "gf", "gg", "gh", "gj", "gk", "gl", "go", "gr", "gs", "gu", "gv", "gw", "gx", "gy", "gz",
-    "ha", "hc", "hd", "he", "hf", "hg", "hh", "hj", "hk", "hl", "ho", "hr", "hs", "hu", "hv", "hw", "hx", "hy", "hz",
-    "ia", "ic", "id", "ie", "if", "ig", "ih", "ii", "ij", "ik", "il", "io", "ir", "is", "iu", "iv", "ix", "iy", "iz",
-    "ji", "jj", "jk", "jl", "jm", "jn", "jp", "jq", "jr", "js", "jt", "ju", "jx", "jy",
-    "ka", "kc", "kd", "ke", "kf", "kg", "kh", "kj", "kk", "kl", "ko", "kr", "ks", "ku", "kv", "kw", "kx", "ky", "kz",
-    "la", "lc", "ld", "le", "lg", "lh", "li", "lj", "lk", "ll", "lm", "ln", "lo", "lp", "lq", "lr", "ls", "lt", "lu", "lv", "lw", "lx", "ly", "lz",
-    "ma", "mb", "mc", "md", "me", "mf", "mg", "mh", "mi", "mj", "mk", "mm", "mn", "mo", "mp", "mq", "mu", "mw", "mz",
-    "na", "nb", "nc", "nd", "ne", "nf", "ng", "nh", "ni", "nj", "nk", "nl", "nm", "nn", "no", "np", "nq", "nr", "ns", "nt", "nu", "nv", "nw", "nz",
-    "oo", "ou",
-    "pa", "pb", "pc", "pd", "pf", "pg", "ph", "pi", "pj", "pk", "pm", "pn", "po", "pp", "pu", "pw", "pz",
-    "qi", "qj", "qk", "ql", "qm", "qn", "qp", "qq", "qr", "qs", "qt", "qu", "qx", "qy",
-    "rc", "re", "rf", "rg", "rh", "ri", "rj", "ro", "rr", "rs", "ru", "rv", "rx", "ry", "rz",
-    "sa", "sc", "sd", "se", "sf", "sg", "sh", "si", "sj", "so", "sr", "ss", "su", "sv", "sy", "sz",
-    "ta", "tc", "td", "te", "tg", "th", "ti", "tj", "tk", "tm", "tn", "to", "tp", "tr", "ts", "tu", "tv", "tw", "ty", "tz",
-    "ua", "uc", "ud", "ue", "uf", "ug", "uh", "ui", "uj", "uk", "ul", "uo", "ur", "uu", "uv", "uw", "ux", "uy", "uz",
-    "va", "vc", "vd", "ve", "vf", "vg", "vh", "vi", "vj", "vk", "vl", "vo", "vr", "vs", "vu", "vv", "vw", "vx", "vy", "vz",
-    "wa", "wd", "wf", "wg", "wh", "wj", "wo", "wu", "ww",
-    "xi", "xj", "xk", "xl", "xm", "xn", "xp", "xq", "xr", "xs", "xt", "xu", "xx", "xy",
-    "ya", "yb", "yc", "yd", "ye", "yh", "yi", "yj", "yk", "yo", "yr", "ys", "yt", "yu", "yy", "yz",
-    "za", "zc", "zd", "ze", "zf", "zg", "zh", "zi", "zj", "zo", "zr", "zs", "zu", "zv", "zw", "zz",
-];
+pub use crate::schemes::{is_valid_xiaohe, VALID_XIAOHE_CODES};
 
 pub const SAME_ROW_TYPO_PENALTY: f32 = -2.5;
 pub const CROSS_ROW_TYPO_PENALTY: f32 = -3.5;
-
-#[inline]
-pub fn is_valid_xiaohe(code: [u8; 2]) -> bool {
-    let s = [code[0].to_ascii_lowercase(), code[1].to_ascii_lowercase()];
-    if let Ok(text) = std::str::from_utf8(&s) {
-        VALID_XIAOHE_CODES.binary_search(&text).is_ok()
-    } else {
-        false
-    }
-}
 
 pub fn segment_xiaohe(keys: &str) -> Result<Vec<[u8; 2]>, String> {
     let cleaned = keys.trim();

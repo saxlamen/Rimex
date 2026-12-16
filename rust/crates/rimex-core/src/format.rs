@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::english::EnglishEngine;
+
 pub const RMX1_MAGIC: &[u8; 4] = b"RMX1";
 pub const RMX1_VERSION: u32 = 1;
 pub const QUANT_Q8_0: u32 = 1;
@@ -13,7 +15,8 @@ pub const Q8_BLOCK_BYTES: usize = 34;
 pub const Q4_BLOCK_BYTES: usize = 18;
 
 pub const RMXA_MAGIC: &[u8; 4] = b"RMXA";
-pub const RMXA_VERSION: u32 = 1;
+pub const RMXA_VERSION_V1: u32 = 1;
+pub const RMXA_VERSION_V2: u32 = 2;
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -241,6 +244,9 @@ pub struct RmxAssets {
     phrase_blob: Vec<u8>,
     rare_codes: Vec<RareCodeSpan>,
     rare_blob: Vec<u8>,
+    toned_spans: Vec<([u8; 2], u8, usize, usize)>,
+    toned_tokens: Vec<u16>,
+    pub english: EnglishEngine,
 }
 
 impl RmxAssets {
@@ -258,7 +264,7 @@ impl RmxAssets {
             return Err(format!("Invalid RMXA magic: {:?}", &raw[0..4]));
         }
         let version = read_u32_le(raw, 4);
-        if version != RMXA_VERSION {
+        if version != RMXA_VERSION_V1 && version != RMXA_VERSION_V2 {
             return Err(format!("Unsupported RMXA version: {version}"));
         }
 
@@ -348,6 +354,47 @@ impl RmxAssets {
         }
         let rare_blob = sec4[n_rare * 12..].to_vec();
 
+        // Section 5 & 6 (RMXA v2 extension): Toned Xiaohe Index + 8,000-word English Dict
+        let mut toned_spans: Vec<([u8; 2], u8, usize, usize)> = Vec::new();
+        let mut toned_tokens: Vec<u16> = Vec::new();
+        let mut english = EnglishEngine::new();
+        let ext_off = read_u32_le(raw, 60) as usize;
+        if version >= RMXA_VERSION_V2 && ext_off > 0 && ext_off + 16 <= raw.len() {
+            let sec5_off = read_u32_le(raw, ext_off) as usize;
+            let sec5_len = read_u32_le(raw, ext_off + 4) as usize;
+            let sec6_off = read_u32_le(raw, ext_off + 8) as usize;
+            let sec6_len = read_u32_le(raw, ext_off + 12) as usize;
+
+            if sec5_len >= 4 && sec5_off + sec5_len <= raw.len() {
+                let sec5 = &raw[sec5_off..sec5_off + sec5_len];
+                let n_toned = read_u32_le(sec5, 0) as usize;
+                toned_spans.reserve(n_toned);
+                let mut pos = 4usize;
+                for _ in 0..n_toned {
+                    if pos + 5 > sec5.len() {
+                        break;
+                    }
+                    let code = [sec5[pos], sec5[pos + 1]];
+                    let tone = sec5[pos + 2];
+                    let cnt = read_u16_le(sec5, pos + 3) as usize;
+                    pos += 5;
+                    if pos + cnt * 4 > sec5.len() {
+                        break;
+                    }
+                    let start = toned_tokens.len();
+                    for j in 0..cnt {
+                        let tid = read_u32_le(sec5, pos + j * 4) as u16;
+                        toned_tokens.push(tid);
+                    }
+                    pos += cnt * 4;
+                    toned_spans.push((code, tone, start, cnt));
+                }
+            }
+            if sec6_len >= 4 && sec6_off + sec6_len <= raw.len() {
+                english = EnglishEngine::from_binary(&raw[sec6_off..sec6_off + sec6_len])?;
+            }
+        }
+
         Ok(Self {
             vocab,
             token_to_id,
@@ -362,6 +409,9 @@ impl RmxAssets {
             phrase_blob,
             rare_codes,
             rare_blob,
+            toned_spans,
+            toned_tokens,
+            english,
         })
     }
 
@@ -443,6 +493,23 @@ impl RmxAssets {
     pub fn rare_code_count(&self) -> usize {
         self.rare_codes.len()
     }
+
+    #[inline]
+    pub fn lookup_toned(&self, code: [u8; 2], tone: u8) -> &[u16] {
+        if !(1..=5).contains(&tone) || self.toned_spans.is_empty() {
+            return &[];
+        }
+        match self
+            .toned_spans
+            .binary_search_by_key(&(code, tone), |&(c, t, _, _)| (c, t))
+        {
+            Ok(idx) => {
+                let (_, _, start, cnt) = self.toned_spans[idx];
+                &self.toned_tokens[start..start + cnt]
+            }
+            Err(_) => &[],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,14 +522,13 @@ mod tests {
         let assets_path = Path::new("../../../exports/assets.rmx");
         assert!(model_path.exists() && assets_path.exists(), "missing exports");
         let weights = RmxModelWeights::load_file(model_path).unwrap();
-        assert_eq!(weights.cfg.vocab_size, 7996);
+        let assets = RmxAssets::load_file(assets_path).unwrap();
+        assert_eq!(weights.cfg.vocab_size, assets.vocab.len());
+        assert!(assets.vocab.len() >= 7000);
         assert_eq!(weights.cfg.d_model, 256);
         assert_eq!(weights.cfg.n_layers, 8);
         assert_eq!(weights.cfg.n_heads, 4);
         assert_eq!(weights.cfg.n_kv_heads, 2);
-
-        let assets = RmxAssets::load_file(assets_path).unwrap();
-        assert_eq!(assets.vocab.len(), 7996);
         assert!(assets.lookup_phrase_bytes("企鵝".as_bytes()).is_some());
         assert!(assets.lookup_phrase_bytes("補齊".as_bytes()).is_some());
         assert!(assets.lookup_phrase_bytes("動物園".as_bytes()).is_some());

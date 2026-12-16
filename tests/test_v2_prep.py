@@ -104,3 +104,51 @@ def test_taiwan_pronunciation_fixes_and_secondary_priors() -> None:
     assert "熟" in index["uz"] and priors["uz"]["熟"] == 0.0
     assert "攜" in index["xi"] and priors["xi"]["攜"] == 0.0
     assert "堤" in index["ti"] and priors["ti"]["堤"] == 0.0
+
+
+def test_simplified_only_filter_has_no_traditional_chars() -> None:
+    from opencc import OpenCC
+    from rimex.data_prep import _SIMPLIFIED_ONLY_CHARS
+
+    cc = OpenCC("s2t")
+    false_positives = [ch for ch in sorted(_SIMPLIFIED_ONLY_CHARS) if cc.convert(ch) == ch]
+    assert false_positives == [], f"Traditional chars found in _SIMPLIFIED_ONLY_CHARS: {false_positives}"
+
+
+def test_v2_vocab_covers_restored_and_top_traditional_chars() -> None:
+    from opencc import OpenCC
+
+    vocab_path = Path("data_v2/vocab.json")
+    index_path = Path("data_v2/xiaohe_index.json")
+    essay_path = Path("data_v2/essay_phrases.json")
+    if not vocab_path.exists() or not index_path.exists():
+        return
+
+    tok = CharTokenizer.load(vocab_path)
+    xindex = json.loads(index_path.read_text(encoding="utf-8"))
+    restored = {
+        "收": "uz",
+        "整": "vg",
+        "效": "xn",
+        "店": "dm",
+        "播": "bo",
+        "操": "cc",
+        "搜": "sz",
+    }
+    for ch, code in restored.items():
+        assert ch in tok.stoi, f"Missing restored char {ch} in vocab.json"
+        tid = tok.stoi[ch]
+        assert tid in xindex.get(code, []), f"Missing {ch} under xiaohe code {code}"
+
+    # Verify top-3000 essay Traditional Han chars have near-complete coverage (no accidental dropouts).
+    if essay_path.exists():
+        from collections import Counter
+        phrases = json.loads(essay_path.read_text(encoding="utf-8"))
+        cc = OpenCC("s2t")
+        char_scores: Counter[str] = Counter()
+        for p, w in phrases.items():
+            for ch in p:
+                char_scores[ch] += w
+        top_chars = [ch for ch, _ in char_scores.most_common(3000) if cc.convert(ch) == ch]
+        missing = [ch for ch in top_chars if ch not in tok.stoi]
+        assert len(missing) <= 20, f"Unexpectedly missing top Traditional chars: {missing[:30]}"

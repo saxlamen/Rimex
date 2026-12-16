@@ -1,18 +1,34 @@
-//! Interactive IME Keystroke State Machine (compatible with Rabbit AutoHotkey v2 & Fcitx5).
+//! Interactive IME Keystroke State Machine (Xiaohe, Zhuyin, Quanpin + Mixed-English 3 Tricks).
 
 use std::collections::HashSet;
 
 use crate::decoder::RollingContextSession;
+use crate::english::apply_auto_space_en;
 use crate::memory::FastMemory;
+use crate::schemes::{
+    is_valid_quanpin_stream, parse_zhuyin_stream_with_spans, segment_quanpin_with_spans,
+    InputScheme,
+};
+use crate::shuangpin::is_valid_xiaohe;
 
 pub const KEY_BACKSPACE: u32 = 0xFF08;
 pub const KEY_TAB: u32 = 0xFF09;
 pub const KEY_RETURN: u32 = 0xFF0D;
 pub const KEY_ESCAPE: u32 = 0xFF1B;
+pub const KEY_UP: u32 = 0xFF52;
+pub const KEY_DOWN: u32 = 0xFF54;
 pub const KEY_PAGE_UP: u32 = 0xFF55;
 pub const KEY_PAGE_DOWN: u32 = 0xFF56;
 pub const KEY_SHIFT_L: u32 = 0xFFE1;
 pub const KEY_SHIFT_R: u32 = 0xFFE2;
+
+// Explicit full-width punctuation keys (so Zhuyin `,` `.` `/` `;` remain distinct from `，。？；：`).
+pub const KEY_ZH_COMMA: u32 = 0xFF80;
+pub const KEY_ZH_PERIOD: u32 = 0xFF81;
+pub const KEY_ZH_QUESTION: u32 = 0xFF82;
+pub const KEY_ZH_BANG: u32 = 0xFF83;
+pub const KEY_ZH_SEMI: u32 = 0xFF84;
+pub const KEY_ZH_COLON: u32 = 0xFF85;
 
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CTRL: u32 = 1 << 1;
@@ -23,7 +39,9 @@ pub struct SessionCandidate {
     pub text: String,
     pub score: f32,
     pub is_rare_fallback: bool,
+    pub is_english: bool,
     pub consumed_keys: usize,
+    pub consumed_xiaohe: String,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +63,9 @@ pub struct SessionStatus {
     pub context_len: usize,
     pub incognito: bool,
     pub typo_tolerance: bool,
+    pub scheme: InputScheme,
+    pub selecting_candidates: bool,
+    pub auto_space_en: bool,
 }
 
 pub struct ImeSession {
@@ -54,13 +75,17 @@ pub struct ImeSession {
     pub page_size: usize,
     pub typo_tolerance: bool,
     pub ascii_mode: bool,
+    pub scheme: InputScheme,
+    pub auto_space_en: bool,
+    pub selecting_candidates: bool,
     raw_keys: String,
-    locked_segments: Vec<(String, String)>, // (keys_slice, chosen_text)
+    locked_segments: Vec<(String, String, String)>, // (raw_slice, xiaohe_slice, chosen_text)
     candidates: Vec<SessionCandidate>,
     single_char_start_idx: usize,
     page: usize,
     highlighted: usize,
     pending_commit: Option<String>,
+    last_committed_char: Option<char>,
 }
 
 impl ImeSession {
@@ -72,6 +97,9 @@ impl ImeSession {
             page_size: 5,
             typo_tolerance: false,
             ascii_mode: false,
+            scheme: InputScheme::Xiaohe,
+            auto_space_en: true,
+            selecting_candidates: false,
             raw_keys: String::new(),
             locked_segments: Vec::new(),
             candidates: Vec::new(),
@@ -79,6 +107,14 @@ impl ImeSession {
             page: 0,
             highlighted: 0,
             pending_commit: None,
+            last_committed_char: None,
+        }
+    }
+
+    pub fn set_scheme(&mut self, scheme: InputScheme) {
+        if self.scheme != scheme {
+            self.clear_composition();
+            self.scheme = scheme;
         }
     }
 
@@ -88,16 +124,24 @@ impl ImeSession {
 
     fn locked_text(&self) -> String {
         let mut out = String::new();
-        for (_, t) in &self.locked_segments {
+        for (_, _, t) in &self.locked_segments {
             out.push_str(t);
         }
         out
     }
 
-    fn locked_keys(&self) -> String {
+    fn locked_xiaohe(&self) -> String {
         let mut out = String::new();
-        for (k, _) in &self.locked_segments {
-            out.push_str(k);
+        for (_, x, _) in &self.locked_segments {
+            out.push_str(x);
+        }
+        out
+    }
+
+    fn locked_raw(&self) -> String {
+        let mut out = String::new();
+        for (r, _, _) in &self.locked_segments {
+            out.push_str(r);
         }
         out
     }
@@ -109,6 +153,7 @@ impl ImeSession {
         self.single_char_start_idx = 0;
         self.page = 0;
         self.highlighted = 0;
+        self.selecting_candidates = false;
     }
 
     pub fn take_commit(&mut self) -> Option<String> {
@@ -118,6 +163,7 @@ impl ImeSession {
     pub fn set_surrounding_text(&mut self, text: &str) -> Result<(), String> {
         self.clear_composition();
         self.rolling.clear()?;
+        self.last_committed_char = text.chars().last();
         if !text.is_empty() {
             self.rolling.commit(text)?;
         }
@@ -126,6 +172,7 @@ impl ImeSession {
 
     pub fn reset_context(&mut self) -> Result<(), String> {
         self.clear_composition();
+        self.last_committed_char = None;
         self.rolling.clear()
     }
 
@@ -140,7 +187,20 @@ impl ImeSession {
             context_len: self.rolling.context_len(),
             incognito: self.memory.incognito,
             typo_tolerance: self.typo_tolerance,
+            scheme: self.scheme,
+            selecting_candidates: self.selecting_candidates,
+            auto_space_en: self.auto_space_en,
         }
+    }
+
+    fn zhuyin_display_and_pending(&self) -> (String, String) {
+        let (spans, pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+        let mut s = String::new();
+        for (syl, _) in spans {
+            s.push_str(&syl.display);
+        }
+        s.push_str(&pending);
+        (s, pending)
     }
 
     pub fn get_context(&self) -> SessionContext {
@@ -157,24 +217,71 @@ impl ImeSession {
 
         let locked_t = self.locked_text();
         let mut preedit = locked_t.clone();
-        if !self.raw_keys.is_empty() {
-            let complete_pairs = (self.raw_keys.len() / 2) * 2;
-            if complete_pairs >= 2 {
+        let display_raw = match self.scheme {
+            InputScheme::Zhuyin => {
+                let (bopo_disp, pending) = self.zhuyin_display_and_pending();
                 if let Some(top) = self.candidates.first() {
                     preedit.push_str(&top.text);
                 }
+                if !pending.is_empty() {
+                    preedit.push_str(&pending);
+                }
+                if locked_t.is_empty() {
+                    bopo_disp
+                } else if bopo_disp.is_empty() {
+                    locked_t
+                } else {
+                    format!("{locked_t}·{bopo_disp}")
+                }
             }
-            if complete_pairs < self.raw_keys.len() {
-                preedit.push_str(&self.raw_keys[complete_pairs..]);
+            InputScheme::Xiaohe => {
+                let complete_pairs = (self.raw_keys.len() / 2) * 2;
+                if let Some(top) = self.candidates.first() {
+                    if top.is_english {
+                        preedit.push_str(&top.text);
+                    } else if complete_pairs >= 2 {
+                        preedit.push_str(&top.text);
+                        if complete_pairs < self.raw_keys.len() {
+                            preedit.push_str(&self.raw_keys[complete_pairs..]);
+                        }
+                    } else {
+                        preedit.push_str(&self.raw_keys);
+                    }
+                } else {
+                    preedit.push_str(&self.raw_keys);
+                }
+                if locked_t.is_empty() {
+                    self.raw_keys.clone()
+                } else if self.raw_keys.is_empty() {
+                    locked_t
+                } else {
+                    format!("{locked_t}·{}", self.raw_keys)
+                }
             }
-        }
-
-        let display_raw = if locked_t.is_empty() {
-            self.raw_keys.clone()
-        } else if self.raw_keys.is_empty() {
-            locked_t
-        } else {
-            format!("{locked_t}·{}", self.raw_keys)
+            InputScheme::Quanpin => {
+                let (spans, rem) = segment_quanpin_with_spans(&self.raw_keys);
+                if let Some(top) = self.candidates.first() {
+                    if top.is_english {
+                        preedit.push_str(&top.text);
+                    } else if !spans.is_empty() {
+                        preedit.push_str(&top.text);
+                        if !rem.is_empty() {
+                            preedit.push_str(&rem);
+                        }
+                    } else {
+                        preedit.push_str(&self.raw_keys);
+                    }
+                } else {
+                    preedit.push_str(&self.raw_keys);
+                }
+                if locked_t.is_empty() {
+                    self.raw_keys.clone()
+                } else if self.raw_keys.is_empty() {
+                    locked_t
+                } else {
+                    format!("{locked_t}·{}", self.raw_keys)
+                }
+            }
         };
 
         SessionContext {
@@ -189,77 +296,122 @@ impl ImeSession {
         }
     }
 
-    fn refresh_candidates(&mut self) {
-        let even_len = (self.raw_keys.len() / 2) * 2;
-        if even_len == 0 {
+    fn codes_to_xiaohe_str(codes: &[[u8; 2]]) -> String {
+        let mut s = String::with_capacity(codes.len() * 2);
+        for c in codes {
+            s.push(c[0] as char);
+            s.push(c[1] as char);
+        }
+        s
+    }
+
+    fn assemble_chinese_candidates(
+        &mut self,
+        syllables: &[[u8; 2]],
+        tones: Option<&[u8]>,
+        syl_end_bytes: &[usize],
+        include_extra_english: bool,
+    ) {
+        let n_syl = syllables.len();
+        if n_syl == 0 {
             self.candidates.clear();
             self.single_char_start_idx = 0;
             self.page = 0;
             self.highlighted = 0;
             return;
         }
-        let n_syl = even_len / 2;
-        let slice = &self.raw_keys[..even_len];
         let locked_txt = self.locked_text();
-        let top_k = if n_syl == 1 {
-            usize::MAX
-        } else {
-            5
-        };
+        let top_k = if n_syl == 1 { usize::MAX } else { 5 };
 
         let decoded = self
             .rolling
-            .decode_progressive_with_locked(
+            .decode_syllables_progressive_with_locked(
                 &locked_txt,
-                slice,
+                syllables,
+                tones,
                 self.beam_size,
                 top_k,
-                self.typo_tolerance,
+                self.typo_tolerance && self.scheme != InputScheme::Zhuyin,
                 true,
                 n_syl >= 2,
                 Some(&self.memory),
             )
             .unwrap_or_default();
 
+        let full_consumed = syl_end_bytes[n_syl - 1];
+        let full_xiaohe = Self::codes_to_xiaohe_str(syllables);
+
         let mut assembled: Vec<SessionCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        // 1. Full remaining phrase candidates
+        // 1. Full remaining Chinese candidates
         for c in decoded.full {
             if seen.insert(c.text.clone()) {
                 assembled.push(SessionCandidate {
                     text: c.text,
                     score: c.score,
                     is_rare_fallback: c.is_rare_fallback,
-                    consumed_keys: even_len,
+                    is_english: false,
+                    consumed_keys: full_consumed,
+                    consumed_xiaohe: full_xiaohe.clone(),
                 });
             }
         }
 
-        // 2. If >= 3 syllables remain, add Top-3 2-syllable prefix candidates
+        // 2. Optional exact mixed-English collision candidate (placed cleanly after Chinese #1-#5)
+        if include_extra_english {
+            let en_cands = self
+                .rolling
+                .decoder
+                .assets
+                .english
+                .suggest_english(&self.raw_keys, true, 1);
+            for ec in en_cands {
+                if seen.insert(ec.text.clone()) {
+                    assembled.push(SessionCandidate {
+                        text: ec.text,
+                        score: -100.0 + (ec.freq as f32) * 0.0001,
+                        is_rare_fallback: false,
+                        is_english: true,
+                        consumed_keys: self.raw_keys.len(),
+                        consumed_xiaohe: String::new(),
+                    });
+                }
+            }
+        }
+
+        // 3. If >= 3 syllables remain, add Top-3 2-syllable prefix candidates
         if n_syl >= 3 {
+            let p2_consumed = syl_end_bytes[1];
+            let p2_xiaohe = Self::codes_to_xiaohe_str(&syllables[..2]);
             for c in decoded.prefix2 {
                 if seen.insert(c.text.clone()) {
                     assembled.push(SessionCandidate {
                         text: c.text,
                         score: c.score,
                         is_rare_fallback: c.is_rare_fallback,
-                        consumed_keys: 4,
+                        is_english: false,
+                        consumed_keys: p2_consumed,
+                        consumed_xiaohe: p2_xiaohe.clone(),
                     });
                 }
             }
         }
 
-        // 3. If >= 2 syllables remain, append ALL 1st-syllable single-char candidates + rare Hanzi
+        // 4. If >= 2 syllables remain, append ALL 1st-syllable single-char candidates + rare Hanzi
         if n_syl >= 2 {
             self.single_char_start_idx = assembled.len();
+            let p1_consumed = syl_end_bytes[0];
+            let p1_xiaohe = Self::codes_to_xiaohe_str(&syllables[..1]);
             for c in decoded.prefix1 {
                 if seen.insert(c.text.clone()) {
                     assembled.push(SessionCandidate {
                         text: c.text,
                         score: c.score,
                         is_rare_fallback: c.is_rare_fallback,
-                        consumed_keys: 2,
+                        is_english: false,
+                        consumed_keys: p1_consumed,
+                        consumed_xiaohe: p1_xiaohe.clone(),
                     });
                 }
             }
@@ -272,51 +424,222 @@ impl ImeSession {
         self.highlighted = 0;
     }
 
+    fn set_english_only_candidates(&mut self) {
+        let en_cands = self
+            .rolling
+            .decoder
+            .assets
+            .english
+            .suggest_english(&self.raw_keys, false, 5);
+        self.candidates = en_cands
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ec)| SessionCandidate {
+                text: ec.text,
+                score: (ec.freq as f32) - (idx as f32) * 0.01,
+                is_rare_fallback: false,
+                is_english: true,
+                consumed_keys: self.raw_keys.len(),
+                consumed_xiaohe: String::new(),
+            })
+            .collect();
+        self.single_char_start_idx = 0;
+        self.page = 0;
+        self.highlighted = 0;
+    }
+
+    fn refresh_candidates(&mut self) {
+        if self.raw_keys.is_empty() {
+            self.candidates.clear();
+            self.single_char_start_idx = 0;
+            self.page = 0;
+            self.highlighted = 0;
+            self.selecting_candidates = false;
+            return;
+        }
+
+        match self.scheme {
+            InputScheme::Xiaohe => {
+                let len = self.raw_keys.len();
+                let even_len = (len / 2) * 2;
+                let mut syls = Vec::with_capacity(even_len / 2);
+                let mut ends = Vec::with_capacity(even_len / 2);
+                let mut all_valid = true;
+                for (i, chunk) in self.raw_keys.as_bytes()[..even_len].chunks_exact(2).enumerate() {
+                    let code = [chunk[0].to_ascii_lowercase(), chunk[1].to_ascii_lowercase()];
+                    if !is_valid_xiaohe(code) {
+                        all_valid = false;
+                    }
+                    syls.push(code);
+                    ends.push((i + 1) * 2);
+                }
+
+                // Trick 2: illegal Xiaohe syllable stream immediately switches to English #1!
+                if !all_valid && !self.typo_tolerance && self.locked_segments.is_empty() {
+                    self.set_english_only_candidates();
+                    return;
+                }
+
+                if syls.is_empty() {
+                    self.candidates.clear();
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                }
+
+                let include_extra_en = all_valid && len >= 2 && self.locked_segments.is_empty();
+                self.assemble_chinese_candidates(&syls, None, &ends, include_extra_en);
+            }
+            InputScheme::Quanpin => {
+                let valid = is_valid_quanpin_stream(&self.raw_keys);
+                if !valid && self.locked_segments.is_empty() {
+                    self.set_english_only_candidates();
+                    return;
+                }
+                let (spans, rem) = segment_quanpin_with_spans(&self.raw_keys);
+                if spans.is_empty() {
+                    self.candidates.clear();
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                }
+                let syls: Vec<[u8; 2]> = spans.iter().map(|&(c, _)| c).collect();
+                let ends: Vec<usize> = spans.iter().map(|&(_, e)| e).collect();
+                let include_extra_en = rem.is_empty()
+                    && self.raw_keys.len() >= 2
+                    && self.locked_segments.is_empty();
+                self.assemble_chinese_candidates(&syls, None, &ends, include_extra_en);
+            }
+            InputScheme::Zhuyin => {
+                let (spans, _pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+                if spans.is_empty() {
+                    self.candidates.clear();
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                }
+                let syls: Vec<[u8; 2]> = spans.iter().map(|(s, _)| s.code).collect();
+                let tones: Vec<u8> = spans.iter().map(|(s, _)| s.tone).collect();
+                let ends: Vec<usize> = spans.iter().map(|&(_, e)| e).collect();
+                self.assemble_chinese_candidates(&syls, Some(&tones), &ends, false);
+            }
+        }
+    }
+
+    fn finalize_commit(&mut self, raw_text: String) {
+        let formatted = if self.auto_space_en {
+            apply_auto_space_en(self.last_committed_char, &raw_text)
+        } else {
+            raw_text
+        };
+        if let Some(last) = formatted.chars().last() {
+            self.last_committed_char = Some(last);
+        }
+        let _ = self.rolling.commit(&formatted);
+        self.pending_commit = Some(formatted);
+        self.clear_composition();
+    }
+
+    fn completed_byte_end_and_pending(&self) -> (usize, String) {
+        match self.scheme {
+            InputScheme::Xiaohe => {
+                let even_len = (self.raw_keys.len() / 2) * 2;
+                (even_len, self.raw_keys[even_len..].to_string())
+            }
+            InputScheme::Quanpin => {
+                let (_, rem) = segment_quanpin_with_spans(&self.raw_keys);
+                let end = self.raw_keys.len().saturating_sub(rem.len());
+                (end, rem)
+            }
+            InputScheme::Zhuyin => {
+                let (spans, pending) = parse_zhuyin_stream_with_spans(&self.raw_keys);
+                let end = spans.last().map(|&(_, e)| e).unwrap_or(0);
+                (end, pending)
+            }
+        }
+    }
+
     fn commit_candidate_at(&mut self, abs_idx: usize, trailing: &str) -> bool {
         let Some(cand) = self.candidates.get(abs_idx).cloned() else {
             return false;
         };
-        let even_len = (self.raw_keys.len() / 2) * 2;
 
-        // Progressive prefix selection: lock segment and re-decode remaining keys!
-        if cand.consumed_keys < even_len {
-            let locked_k = self.raw_keys[..cand.consumed_keys].to_string();
-            self.locked_segments.push((locked_k, cand.text));
-            self.raw_keys = self.raw_keys[cand.consumed_keys..].to_string();
-            self.refresh_candidates();
+        // English candidate commits raw_keys cleanly as one unit.
+        if cand.is_english {
+            let mut full = self.locked_text();
+            full.push_str(&cand.text);
+            full.push_str(trailing);
+            self.finalize_commit(full);
             return true;
         }
 
-        // Final segment selected: assemble locked_segments + final choice + trailing
-        let mut full_keys = self.locked_keys();
-        full_keys.push_str(&self.raw_keys[..even_len]);
+        let (completed_end, pending_tail) = self.completed_byte_end_and_pending();
+
+        // Progressive prefix selection: lock segment and re-decode remaining keys!
+        if cand.consumed_keys < completed_end
+            || (self.scheme == InputScheme::Zhuyin && !pending_tail.is_empty())
+        {
+            let lock_end = cand.consumed_keys.min(self.raw_keys.len());
+            let locked_raw_slice = self.raw_keys[..lock_end].to_string();
+            self.locked_segments
+                .push((locked_raw_slice, cand.consumed_xiaohe, cand.text));
+            self.raw_keys = self.raw_keys[lock_end..].to_string();
+            let keep_sel = self.scheme == InputScheme::Zhuyin && !self.raw_keys.is_empty();
+            self.refresh_candidates();
+            self.selecting_candidates = keep_sel && !self.candidates.is_empty();
+            return true;
+        }
+
+        // Final segment selected: assemble locked_segments + final choice + optional tail + trailing
+        let mut full_xiaohe = self.locked_xiaohe();
+        full_xiaohe.push_str(&cand.consumed_xiaohe);
 
         let mut full_text = self.locked_text();
         full_text.push_str(&cand.text);
 
         // Auto-learn multi-step progressive selections OR corrections (#2-#5)
         if (!self.locked_segments.is_empty() || abs_idx > 0)
-            && even_len == self.raw_keys.len()
-            && full_keys.len() >= 2
+            && completed_end == self.raw_keys.len()
+            && full_xiaohe.len() >= 2
         {
-            self.memory.record(&full_keys, &full_text);
+            self.memory.record(&full_xiaohe, &full_text);
         }
 
-        if even_len < self.raw_keys.len() {
-            full_text.push_str(&self.raw_keys[even_len..]);
+        if completed_end < self.raw_keys.len() && self.scheme != InputScheme::Zhuyin {
+            full_text.push_str(&self.raw_keys[completed_end..]);
         }
         full_text.push_str(trailing);
 
-        let _ = self.rolling.commit(&full_text);
-        self.pending_commit = Some(full_text);
-        self.clear_composition();
+        self.finalize_commit(full_text);
         true
     }
 
     fn raw_full_keys(&self) -> String {
-        let mut out = self.locked_keys();
+        let mut out = self.locked_raw();
         out.push_str(&self.raw_keys);
         out
+    }
+
+    fn is_zhuyin_char(ch: char) -> bool {
+        matches!(
+            ch.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' | ',' | '.' | '/' | ';' | '-'
+        )
+    }
+
+    fn map_explicit_zh_punct(key: u32) -> Option<&'static str> {
+        match key {
+            KEY_ZH_COMMA => Some("，"),
+            KEY_ZH_PERIOD => Some("。"),
+            KEY_ZH_QUESTION => Some("？"),
+            KEY_ZH_BANG => Some("！"),
+            KEY_ZH_SEMI => Some("；"),
+            KEY_ZH_COLON => Some("："),
+            _ => None,
+        }
     }
 
     fn map_zh_punct(ch: u8) -> Option<&'static str> {
@@ -341,9 +664,7 @@ impl ImeSession {
             self.ascii_mode = !self.ascii_mode;
             if self.ascii_mode && self.is_composing() {
                 let raw = self.raw_full_keys();
-                let _ = self.rolling.commit(&raw);
-                self.pending_commit = Some(raw);
-                self.clear_composition();
+                self.finalize_commit(raw);
             }
             return true;
         }
@@ -356,11 +677,13 @@ impl ImeSession {
         if key == KEY_BACKSPACE || key == 0x08 {
             if !self.raw_keys.is_empty() {
                 self.raw_keys.pop();
+                self.selecting_candidates = false;
                 self.refresh_candidates();
                 return true;
             }
-            if let Some((prev_keys, _)) = self.locked_segments.pop() {
-                self.raw_keys = prev_keys;
+            if let Some((prev_raw, _, _)) = self.locked_segments.pop() {
+                self.raw_keys = prev_raw;
+                self.selecting_candidates = false;
                 self.refresh_candidates();
                 return true;
             }
@@ -375,6 +698,9 @@ impl ImeSession {
             let target_page = self.single_char_start_idx / self.page_size;
             self.page = target_page;
             self.highlighted = 0;
+            if self.scheme == InputScheme::Zhuyin {
+                self.selecting_candidates = true;
+            }
             return true;
         }
 
@@ -383,12 +709,56 @@ impl ImeSession {
             if !self.is_composing() {
                 return false;
             }
+            if self.scheme == InputScheme::Zhuyin && self.selecting_candidates {
+                self.selecting_candidates = false;
+                return true;
+            }
             self.clear_composition();
             return true;
         }
 
-        // PageUp / PageDown
-        if key == KEY_PAGE_UP || (self.is_composing() && (key == b'-' as u32 || key == b'[' as u32)) {
+        // Up / Down arrows
+        if key == KEY_DOWN {
+            if !self.is_composing() || self.candidates.is_empty() {
+                return false;
+            }
+            if self.scheme == InputScheme::Zhuyin && !self.selecting_candidates {
+                self.selecting_candidates = true;
+                return true;
+            }
+            let max_page = self.candidates.len().saturating_sub(1) / self.page_size;
+            if self.page < max_page {
+                self.page += 1;
+                self.highlighted = 0;
+            }
+            return true;
+        }
+        if key == KEY_UP {
+            if !self.is_composing() || self.candidates.is_empty() {
+                return false;
+            }
+            if self.scheme == InputScheme::Zhuyin {
+                if !self.selecting_candidates {
+                    return false;
+                }
+                if self.page == 0 {
+                    self.selecting_candidates = false;
+                    return true;
+                }
+            }
+            if self.page > 0 {
+                self.page -= 1;
+                self.highlighted = 0;
+            }
+            return true;
+        }
+
+        // PageUp / PageDown (note: '-' is a Zhuyin key when not selecting_candidates!)
+        let allow_dash_paging = self.scheme != InputScheme::Zhuyin || self.selecting_candidates;
+        if key == KEY_PAGE_UP
+            || (self.is_composing()
+                && ((allow_dash_paging && key == b'-' as u32) || key == b'[' as u32))
+        {
             if !self.is_composing() {
                 return false;
             }
@@ -398,7 +768,9 @@ impl ImeSession {
             }
             return true;
         }
-        if key == KEY_PAGE_DOWN || (self.is_composing() && (key == b'=' as u32 || key == b']' as u32)) {
+        if key == KEY_PAGE_DOWN
+            || (self.is_composing() && (key == b'=' as u32 || key == b']' as u32))
+        {
             if !self.is_composing() {
                 return false;
             }
@@ -417,9 +789,7 @@ impl ImeSession {
             }
             if (modifiers & MOD_SHIFT) != 0 {
                 let raw = self.raw_full_keys();
-                let _ = self.rolling.commit(&raw);
-                self.pending_commit = Some(raw);
-                self.clear_composition();
+                self.finalize_commit(raw);
                 return true;
             }
             let abs_idx = self.page * self.page_size + self.highlighted;
@@ -431,9 +801,7 @@ impl ImeSession {
                 } else {
                     self.raw_keys.clone()
                 };
-                let _ = self.rolling.commit(&fallback);
-                self.pending_commit = Some(fallback);
-                self.clear_composition();
+                self.finalize_commit(fallback);
             }
             return true;
         }
@@ -443,6 +811,15 @@ impl ImeSession {
             if !self.is_composing() {
                 return false;
             }
+            if self.scheme == InputScheme::Zhuyin {
+                let (_disp, pending) = self.zhuyin_display_and_pending();
+                if !pending.is_empty() {
+                    self.raw_keys.push(' ');
+                    self.selecting_candidates = false;
+                    self.refresh_candidates();
+                    return true;
+                }
+            }
             let abs_idx = self.page * self.page_size + self.highlighted;
             if !self.commit_candidate_at(abs_idx, "") {
                 let fallback = if !self.locked_segments.is_empty() {
@@ -452,15 +829,30 @@ impl ImeSession {
                 } else {
                     self.raw_keys.clone()
                 };
-                let _ = self.rolling.commit(&fallback);
-                self.pending_commit = Some(fallback);
-                self.clear_composition();
+                self.finalize_commit(fallback);
             }
             return true;
         }
 
-        // Digit selection 1..=5
-        if self.is_composing() && (b'1' as u32..=b'5' as u32).contains(&key) {
+        // Explicit Chinese punctuation (from Shift+comma etc. in Zhuyin)
+        if let Some(zh_p) = Self::map_explicit_zh_punct(key) {
+            if self.is_composing() {
+                let abs_idx = self.page * self.page_size + self.highlighted;
+                if !self.commit_candidate_at(abs_idx, zh_p) {
+                    let mut fallback = self.locked_text();
+                    fallback.push_str(&self.raw_keys);
+                    fallback.push_str(zh_p);
+                    self.finalize_commit(fallback);
+                }
+            } else {
+                self.finalize_commit(zh_p.to_string());
+            }
+            return true;
+        }
+
+        // Digit selection 1..=5: active in Xiaohe/Quanpin, AND in Zhuyin ONLY when selecting_candidates == true!
+        let digits_select = self.scheme != InputScheme::Zhuyin || self.selecting_candidates;
+        if self.is_composing() && digits_select && (b'1' as u32..=b'5' as u32).contains(&key) {
             let slot = (key - b'1' as u32) as usize;
             let abs_idx = self.page * self.page_size + slot;
             if self.commit_candidate_at(abs_idx, "") {
@@ -468,17 +860,37 @@ impl ImeSession {
             }
         }
 
-        // ASCII a-z appends to Xiaohe composition
-        if (b'a' as u32..=b'z' as u32).contains(&key) {
-            let ch = (key as u8) as char;
-            self.raw_keys.push(ch);
-            if self.raw_keys.len() % 2 == 0 {
-                self.refresh_candidates();
+        // Scheme-specific syllable key input
+        match self.scheme {
+            InputScheme::Zhuyin => {
+                if let Some(ch) = char::from_u32(key) {
+                    if Self::is_zhuyin_char(ch) {
+                        self.selecting_candidates = false;
+                        self.raw_keys.push(ch.to_ascii_lowercase());
+                        self.refresh_candidates();
+                        return true;
+                    }
+                }
             }
-            return true;
+            InputScheme::Xiaohe => {
+                if (b'a' as u32..=b'z' as u32).contains(&key) {
+                    let ch = (key as u8) as char;
+                    self.raw_keys.push(ch);
+                    self.refresh_candidates();
+                    return true;
+                }
+            }
+            InputScheme::Quanpin => {
+                if (b'a' as u32..=b'z' as u32).contains(&key) || (self.is_composing() && key == b'\'' as u32) {
+                    let ch = (key as u8) as char;
+                    self.raw_keys.push(ch);
+                    self.refresh_candidates();
+                    return true;
+                }
+            }
         }
 
-        // Chinese punctuation
+        // Standard Chinese punctuation in Xiaohe / Quanpin (or Shifted ?, !, : in Zhuyin)
         if key <= 0x7F {
             if let Some(zh_p) = Self::map_zh_punct(key as u8) {
                 if self.is_composing() {
@@ -487,13 +899,10 @@ impl ImeSession {
                         let mut fallback = self.locked_text();
                         fallback.push_str(&self.raw_keys);
                         fallback.push_str(zh_p);
-                        let _ = self.rolling.commit(&fallback);
-                        self.pending_commit = Some(fallback);
-                        self.clear_composition();
+                        self.finalize_commit(fallback);
                     }
                 } else {
-                    let _ = self.rolling.commit(zh_p);
-                    self.pending_commit = Some(zh_p.to_string());
+                    self.finalize_commit(zh_p.to_string());
                 }
                 return true;
             }
@@ -528,7 +937,6 @@ mod tests {
     }
 
     fn select_target_with_paging(ime: &mut ImeSession, target: &str) {
-        // Jump to single-char page first if >= 2 syllables remain
         if ime.raw_keys.len() >= 4 {
             assert!(ime.process_key(KEY_TAB, 0));
         }
@@ -552,30 +960,24 @@ mod tests {
     fn test_ime_session_odd_even_backspace_pagination_and_rare_hanzi() {
         let mut ime = make_session();
 
-        // Odd key 'y' -> composing, pending key without error
         assert!(ime.process_key(b'y' as u32, 0));
         assert_eq!(ime.get_context().raw_keys, "y");
 
-        // Even key 'k' -> "yk" (1 syllable, includes rare Hanzi like 媖!)
         assert!(ime.process_key(b'k' as u32, 0));
         let ctx = ime.get_context();
         assert_eq!(ctx.raw_keys, "yk");
         assert!(ctx.total_candidates > 5);
 
-        // PageDown -> moves to page 1
         assert!(ime.process_key(KEY_PAGE_DOWN, 0));
         assert_eq!(ime.get_context().page, 1);
 
-        // Backspace -> drops 'k', back to "y"
         assert!(ime.process_key(KEY_BACKSPACE, 0));
         assert_eq!(ime.get_context().raw_keys, "y");
 
-        // Backspace -> empty, not composing
         assert!(ime.process_key(KEY_BACKSPACE, 0));
         assert!(!ime.is_composing());
         assert!(!ime.process_key(KEY_BACKSPACE, 0));
 
-        // Full phrase + punctuation commit: "jbtmtmqihfhc," -> "今天天氣很好，"
         for b in b"jbtmtmqihfhc," {
             assert!(ime.process_key(*b as u32, 0));
         }
@@ -588,16 +990,13 @@ mod tests {
     fn test_progressive_prefix_selection_and_auto_learn_name() {
         let mut ime = make_session();
 
-        // Type "lnyuig" all at once
         for &b in b"lnyuig" {
             assert!(ime.process_key(b as u32, 0));
         }
 
-        // Tab jumps directly to single-char page
         assert!(ime.process_key(KEY_TAB, 0));
         assert!(ime.get_context().page >= 1);
 
-        // 1. Pick "廖" (consumes "ln", locks "廖", leaves "yuig")
         select_target_with_paging(&mut ime, "廖");
         assert!(ime.is_composing());
         assert!(ime.take_commit().is_none());
@@ -605,21 +1004,15 @@ mod tests {
         assert_eq!(ctx1.raw_keys, "廖·yuig");
         assert!(ctx1.preedit.starts_with("廖"));
 
-        // Test Backspace unlocking locked segment, then re-locking cleanly
-        // (Actually test unlocking in a dedicated check below so we keep flow crisp.)
-
-        // 2. Pick "語" (consumes "yu", locks "語", leaves "ig")
         select_target_with_paging(&mut ime, "語");
         assert!(ime.is_composing());
         assert!(ime.take_commit().is_none());
         assert_eq!(ime.get_context().raw_keys, "廖語·ig");
 
-        // 3. Pick "澄" (consumes final "ig" -> commits "廖語澄" and auto-learns "lnyuig" -> "廖語澄"!)
         select_target_with_paging(&mut ime, "澄");
         assert!(!ime.is_composing());
         assert_eq!(ime.take_commit().as_deref(), Some("廖語澄"));
 
-        // Type "lnyuig" a second time -> "廖語澄" MUST immediately be #1 on page 0!
         for &b in b"lnyuig" {
             assert!(ime.process_key(b as u32, 0));
         }
@@ -628,20 +1021,16 @@ mod tests {
         assert_eq!(ctx2.candidates[0].0, "廖語澄");
         assert!(ime.process_key(KEY_ESCAPE, 0));
 
-        // Verify Backspace unlocks locked segment when raw_keys becomes empty
-        for &b in b"ln" {
-            assert!(ime.process_key(b as u32, 0));
-        }
-        // Re-test with 4 keys "lnyu": lock "廖" -> raw_keys = "yu" -> Backspace x2 -> empty -> Backspace unlocks "ln"!
-        for &b in b"yu" {
+        for &b in b"lnyu" {
             assert!(ime.process_key(b as u32, 0));
         }
         select_target_with_paging(&mut ime, "廖");
         assert_eq!(ime.get_context().raw_keys, "廖·yu");
-        assert!(ime.process_key(KEY_BACKSPACE, 0)); // "廖·y"
-        assert!(ime.process_key(KEY_BACKSPACE, 0)); // "廖" (raw_keys empty)
+        assert!(ime.process_key(KEY_BACKSPACE, 0));
+        assert_eq!(ime.get_context().raw_keys, "廖·y");
+        assert!(ime.process_key(KEY_BACKSPACE, 0));
         assert_eq!(ime.get_context().raw_keys, "廖");
-        assert!(ime.process_key(KEY_BACKSPACE, 0)); // unlocks "ln"!
+        assert!(ime.process_key(KEY_BACKSPACE, 0));
         assert_eq!(ime.get_context().raw_keys, "ln");
     }
 
@@ -649,20 +1038,14 @@ mod tests {
     fn test_single_syllable_all_vocab_chars_and_liao_neng_xu() {
         let mut ime = make_session();
 
-        // 1. Typing "xu" alone MUST expose EVERY main-vocab char in xiaohe_index['xu'], including "煦"!
         assert!(ime.process_key(b'x' as u32, 0));
         assert!(ime.process_key(b'u' as u32, 0));
         let expected_xu_count = ime.rolling.decoder.assets.lookup_xiaohe(*b"xu").len();
         let ctx_xu = ime.get_context();
-        assert!(
-            ctx_xu.total_candidates >= expected_xu_count,
-            "Expected at least {expected_xu_count} candidates for 'xu', got {}",
-            ctx_xu.total_candidates
-        );
+        assert!(ctx_xu.total_candidates >= expected_xu_count);
         select_target_with_paging(&mut ime, "煦");
         assert_eq!(ime.take_commit().as_deref(), Some("煦"));
 
-        // 2. Typing "lnngxu" -> progressive lock "廖" -> "能" -> "煦" -> commits "廖能煦"
         for &b in b"lnngxu" {
             assert!(ime.process_key(b as u32, 0));
         }
@@ -674,12 +1057,107 @@ mod tests {
         assert!(!ime.is_composing());
         assert_eq!(ime.take_commit().as_deref(), Some("廖能煦"));
 
-        // 3. Re-typing "lnngxu" immediately ranks "廖能煦" at #1!
         for &b in b"lnngxu" {
             assert!(ime.process_key(b as u32, 0));
         }
         let ctx_learned = ime.get_context();
         assert_eq!(ctx_learned.page, 0);
         assert_eq!(ctx_learned.candidates[0].0, "廖能煦");
+    }
+
+    #[test]
+    fn test_zhuyin_quanpin_and_mixed_english_pangu() {
+        let mut ime = make_session();
+
+        // 1. Zhuyin mode: "su3cl3" -> 你好, "5j4up " -> 注音, "2k7" -> 的
+        ime.set_scheme(InputScheme::Zhuyin);
+        for &b in b"su3cl3" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert!(ime.is_composing());
+        assert!(!ime.selecting_candidates);
+        assert_eq!(ime.get_context().candidates[0].0, "你好");
+        // Down arrow enters selection mode, then '1' commits #1!
+        assert!(ime.process_key(KEY_DOWN, 0));
+        assert!(ime.selecting_candidates);
+        assert!(ime.process_key(b'1' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("你好"));
+        let _ = ime.reset_context();
+
+        for &b in b"5j4up " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "注音");
+        assert!(ime.process_key(b' ' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("注音"));
+        let _ = ime.reset_context();
+
+        for &b in b"ji32k7" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "我的");
+        assert!(ime.process_key(b' ' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("我的"));
+
+        let _ = ime.reset_context();
+        // Standalone neutral tone "2k7" (de5) surfaces "的", "得", "地" on page 1
+        for &b in b"2k7" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        let de_cands = ime.get_context().candidates;
+        assert!(de_cands.iter().any(|(t, _)| t == "的"));
+        assert!(ime.process_key(KEY_ESCAPE, 0));
+        let _ = ime.reset_context();
+
+        // 2. Quanpin mode: "jintiantianqihenhao" -> 今天天氣很好, "zhengge" -> 整個
+        ime.set_scheme(InputScheme::Quanpin);
+        for &b in b"jintiantianqihenhao" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "今天天氣很好");
+        assert!(ime.process_key(b' ' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("今天天氣很好"));
+        let _ = ime.reset_context();
+
+        for &b in b"zhengge" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "整個");
+        assert!(ime.process_key(b' ' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some("整個"));
+        let _ = ime.reset_context();
+
+        // 3. Mixed-English 3 tricks + Pangu auto-space:
+        //    "這是一個" (zhuyin/xiaohe) + "rust" + Space -> " Rust", + "ulrufa" -> " 輸入法"
+        ime.set_scheme(InputScheme::Xiaohe);
+        for &b in b"veuiyige " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.take_commit().as_deref(), Some("這是一個"));
+
+        for &b in b"rust" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().candidates[0].0, "Rust");
+        assert!(ime.process_key(b' ' as u32, 0));
+        assert_eq!(ime.take_commit().as_deref(), Some(" Rust"));
+
+        for &b in b"uurufa " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.take_commit().as_deref(), Some(" 輸入法"));
+
+        // Docker & API in Xiaohe & Quanpin
+        let _ = ime.reset_context();
+        for &b in b"docker " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.take_commit().as_deref(), Some("Docker"));
+
+        let _ = ime.reset_context();
+        for &b in b"api " {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.take_commit().as_deref(), Some("API"));
     }
 }

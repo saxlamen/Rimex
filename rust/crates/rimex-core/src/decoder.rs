@@ -63,6 +63,43 @@ impl BeamSearchDecoder {
         self.pref_biases.clear();
     }
 
+    fn get_syllable_candidates_with_tone(
+        &self,
+        syllable: [u8; 2],
+        tone: u8,
+        typo_tolerance: bool,
+    ) -> Vec<(usize, f32)> {
+        if (1..=5).contains(&tone) {
+            let toned_tids = self.assets.lookup_toned(syllable, tone);
+            if !toned_tids.is_empty() {
+                let exact = self.assets.lookup_xiaohe(syllable);
+                let mut out = Vec::with_capacity(toned_tids.len());
+                let mut seen: HashMap<usize, ()> = HashMap::with_capacity(toned_tids.len());
+                for &tid_u16 in toned_tids {
+                    let tid = tid_u16 as usize;
+                    if seen.insert(tid, ()).is_some() {
+                        continue;
+                    }
+                    let raw_prior = exact
+                        .iter()
+                        .find(|e| e.token_id == tid_u16)
+                        .map(|e| e.prior)
+                        .unwrap_or(0.0);
+                    let prior = if self.prior_weight != 0.0 {
+                        self.prior_weight * raw_prior
+                    } else {
+                        0.0
+                    };
+                    let pref = self.pref_biases.get(&tid).copied().unwrap_or(0.0);
+                    out.push((tid, prior + pref));
+                }
+                out.sort_by_key(|&(tid, _)| tid);
+                return out;
+            }
+        }
+        self.get_syllable_candidates(syllable, typo_tolerance)
+    }
+
     fn get_syllable_candidates(&self, syllable: [u8; 2], typo_tolerance: bool) -> Vec<(usize, f32)> {
         let exact = self.assets.lookup_xiaohe(syllable);
         let mut out: Vec<(usize, f32)> = Vec::with_capacity(exact.len().max(16));
@@ -149,6 +186,7 @@ impl BeamSearchDecoder {
     ) -> Result<Vec<Candidate>, String> {
         let res = self.decode_from_kv_progressive(
             syllables,
+            None,
             init_logits,
             init_kv,
             beam_size,
@@ -165,6 +203,7 @@ impl BeamSearchDecoder {
     pub fn decode_from_kv_progressive(
         &self,
         syllables: &[[u8; 2]],
+        tones: Option<&[u8]>,
         init_logits: &[f32],
         init_kv: &KvCache,
         beam_size: usize,
@@ -179,7 +218,8 @@ impl BeamSearchDecoder {
             return Ok(DecodeWithPrefixes::default());
         }
         let vocab = self.engine.cfg().vocab_size;
-        let cands0 = self.get_syllable_candidates(syllables[0], typo_tolerance);
+        let tone0 = tones.and_then(|t| t.first().copied()).unwrap_or(0);
+        let cands0 = self.get_syllable_candidates_with_tone(syllables[0], tone0, typo_tolerance);
         if cands0.is_empty() {
             return Ok(DecodeWithPrefixes::default());
         }
@@ -245,7 +285,8 @@ impl BeamSearchDecoder {
             let mut flat_scores: Vec<(usize, usize, f32)> = Vec::with_capacity(beam_size * 64);
 
             for (step_idx, &syl) in syllables.iter().enumerate().skip(1) {
-                let cands = self.get_syllable_candidates(syl, typo_tolerance);
+                let tone_s = tones.and_then(|t| t.get(step_idx).copied()).unwrap_or(0);
+                let cands = self.get_syllable_candidates_with_tone(syl, tone_s, typo_tolerance);
                 if cands.is_empty() {
                     return Ok(DecodeWithPrefixes {
                         full: Vec::new(),
@@ -447,9 +488,10 @@ impl BeamSearchDecoder {
         })
     }
 
-    pub fn decode(
+    pub fn decode_syllables(
         &self,
-        keys: &str,
+        syllables: &[[u8; 2]],
+        tones: Option<&[u8]>,
         context_text: &str,
         beam_size: usize,
         top_k: usize,
@@ -457,7 +499,6 @@ impl BeamSearchDecoder {
         include_rare_on_single: bool,
         memory: Option<&FastMemory>,
     ) -> Result<Vec<Candidate>, String> {
-        let syllables = segment_xiaohe(keys)?;
         if syllables.is_empty() {
             return Ok(Vec::new());
         }
@@ -486,16 +527,43 @@ impl BeamSearchDecoder {
             .forward_step(&prefix, 1, prefix.len(), &mut kv, &mut ws)?;
         let init_logits = ws.logits[..self.engine.cfg().vocab_size].to_vec();
 
-        self.decode_from_kv(
+        Ok(self
+            .decode_from_kv_progressive(
+                syllables,
+                tones,
+                &init_logits,
+                &kv,
+                beam_size,
+                top_k,
+                typo_tolerance,
+                include_rare_on_single,
+                false,
+                memory,
+                &mut ws,
+            )?
+            .full)
+    }
+
+    pub fn decode(
+        &self,
+        keys: &str,
+        context_text: &str,
+        beam_size: usize,
+        top_k: usize,
+        typo_tolerance: bool,
+        include_rare_on_single: bool,
+        memory: Option<&FastMemory>,
+    ) -> Result<Vec<Candidate>, String> {
+        let syllables = segment_xiaohe(keys)?;
+        self.decode_syllables(
             &syllables,
-            &init_logits,
-            &kv,
+            None,
+            context_text,
             beam_size,
             top_k,
             typo_tolerance,
             include_rare_on_single,
             memory,
-            &mut ws,
         )
     }
 }
@@ -601,6 +669,31 @@ impl RollingContextSession {
         memory: Option<&FastMemory>,
     ) -> Result<DecodeWithPrefixes, String> {
         let syllables = segment_xiaohe(keys)?;
+        self.decode_syllables_progressive_with_locked(
+            locked_text,
+            &syllables,
+            None,
+            beam_size,
+            top_k,
+            typo_tolerance,
+            include_rare_on_single,
+            collect_prefixes,
+            memory,
+        )
+    }
+
+    pub fn decode_syllables_progressive_with_locked(
+        &mut self,
+        locked_text: &str,
+        syllables: &[[u8; 2]],
+        tones: Option<&[u8]>,
+        beam_size: usize,
+        top_k: usize,
+        typo_tolerance: bool,
+        include_rare_on_single: bool,
+        collect_prefixes: bool,
+        memory: Option<&FastMemory>,
+    ) -> Result<DecodeWithPrefixes, String> {
         if syllables.is_empty() {
             return Ok(DecodeWithPrefixes::default());
         }
@@ -625,7 +718,8 @@ impl RollingContextSession {
             }
 
             return self.decoder.decode_from_kv_progressive(
-                &syllables,
+                syllables,
+                tones,
                 &self.last_logits,
                 &self.kv_cache,
                 beam_size,
@@ -674,7 +768,8 @@ impl RollingContextSession {
 
         let init_logits = self.ws.logits[..vocab].to_vec();
         self.decoder.decode_from_kv_progressive(
-            &syllables,
+            syllables,
+            tones,
             &init_logits,
             &tmp_kv,
             beam_size,

@@ -24,8 +24,8 @@ _SIMPLIFIED_ONLY_CHARS = frozenset(
     "这为个发说时来国会对与进经机现们点动还见头东车马风长门问间开书学电话"
     "么无业产体认记语调质资设该证识备变转达运选连远际阶随难验响类题额颜"
     "飞饭鱼鸟黄齐龙龟齿龄买卖实华区单压厂广应庆态怀总恋恶惊惨惯战户扩扫"
-    "扬护报拟拥择损换据搜播操收效整断显铁银铜锅钱钟钢针镜闭闻闹阅庄库"
-    "店庙庞废"
+    "扬护报拟拥择损换据断显铁银铜锅钱钟钢针镜闭闻闹阅庄库"
+    "庙庞废"
 )
 
 # Cantonese-specific lexical characters to exclude for pure Mandarin zh-TW.

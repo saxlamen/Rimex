@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use rimex_core::schemes::InputScheme;
+
 use crate::config::ToggleKey;
 use crate::win32::*;
 
@@ -13,9 +15,13 @@ pub const IDM_TOGGLE_TYPO: usize = 1002;
 pub const IDM_TOGGLE_INCOGNITO: usize = 1003;
 pub const IDM_TOGGLE_THEME: usize = 1004;
 pub const IDM_CLEAR_CTX: usize = 1005;
+pub const IDM_TOGGLE_AUTO_SPACE: usize = 1006;
 pub const IDM_TOGGLE_KEY_SHIFT: usize = 1010;
 pub const IDM_TOGGLE_KEY_CTRL_SPACE: usize = 1011;
 pub const IDM_TOGGLE_KEY_BOTH: usize = 1012;
+pub const IDM_SCHEME_XIAOHE: usize = 1020;
+pub const IDM_SCHEME_ZHUYIN: usize = 1021;
+pub const IDM_SCHEME_QUANPIN: usize = 1022;
 pub const IDM_EXIT: usize = 1099;
 pub const IDM_MODEL_BASE: usize = 2000;
 
@@ -27,7 +33,7 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn create(hinst: HINSTANCE, hwnd: HWND, tip: &str) -> Self {
+    pub fn create(hinst: HINSTANCE, hwnd: HWND, tip: &str, ascii_mode: bool) -> Self {
         let glyph_r: [&[u8; 7]; 9] = [
             b"1111100",
             b"1000010",
@@ -54,7 +60,8 @@ impl TrayIcon {
         let hicon_zh = Self::create_badge_icon(hinst, &glyph_r, (45, 108, 223));
         let hicon_en = Self::create_badge_icon(hinst, &glyph_e, (90, 98, 112));
 
-        let nid = Self::build_nid(hwnd, hicon_zh, tip);
+        let init_icon = if ascii_mode { hicon_en } else { hicon_zh };
+        let nid = Self::build_nid(hwnd, init_icon, tip);
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &nid);
         }
@@ -177,6 +184,8 @@ pub fn discover_models(exe_dir: &Path) -> Vec<String> {
 pub fn show_context_menu(
     hwnd: HWND,
     ascii_mode: bool,
+    scheme: InputScheme,
+    auto_space_en: bool,
     typo: bool,
     incognito: bool,
     dark_theme: bool,
@@ -195,8 +204,30 @@ pub fn show_context_menu(
         "切換為英文模式"
     };
     let w_mode = to_wide_null(mode_label);
+    let w_sc_zy = to_wide_null("輸入方案: 注音 (Zhuyin)");
+    let w_sc_xh = to_wide_null("輸入方案: 小鶴雙拼 (Xiaohe)");
+    let w_sc_qp = to_wide_null("輸入方案: 全拼 (Quanpin)");
     unsafe {
         AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MODE, w_mode.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING | if scheme == InputScheme::Zhuyin { MF_CHECKED } else { 0 },
+            IDM_SCHEME_ZHUYIN,
+            w_sc_zy.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if scheme == InputScheme::Xiaohe { MF_CHECKED } else { 0 },
+            IDM_SCHEME_XIAOHE,
+            w_sc_xh.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if scheme == InputScheme::Quanpin { MF_CHECKED } else { 0 },
+            IDM_SCHEME_QUANPIN,
+            w_sc_qp.as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     }
 
@@ -243,6 +274,7 @@ pub fn show_context_menu(
         }
     }
 
+    let w_auto_sp = to_wide_null("中英自動補空白");
     let w_typo = to_wide_null("容錯模式 (鄰近鍵糾錯)");
     let w_incog = to_wide_null("無痕模式 (不寫入硬碟)");
     let w_theme = to_wide_null("深色主題");
@@ -250,6 +282,12 @@ pub fn show_context_menu(
     let w_exit = to_wide_null("結束 Rimex");
 
     unsafe {
+        AppendMenuW(
+            menu,
+            MF_STRING | if auto_space_en { MF_CHECKED } else { 0 },
+            IDM_TOGGLE_AUTO_SPACE,
+            w_auto_sp.as_ptr(),
+        );
         AppendMenuW(
             menu,
             MF_STRING | if typo { MF_CHECKED } else { 0 },

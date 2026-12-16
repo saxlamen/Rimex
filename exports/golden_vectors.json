@@ -33,7 +33,7 @@
         "quant_type": 1,
         "group_size": 32,
         "config": {
-          "vocab_size": 7996,
+          "vocab_size": 7768,
           "d_model": 256,
           "n_layers": 8,
           "n_heads": 4,
@@ -51,35 +51,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -37926.2305,
-          "last_logits_l2": 504.1515,
+          "last_logits_sum": -35227.4062,
+          "last_logits_l2": 491.3299,
           "last_logits_top5_ids": [
             12,
             17,
-            65,
+            62,
             10,
-            84
+            49
           ],
           "top5_candidates": [
             {
               "text": "沒有喔會不起",
-              "score": -30.9302
-            },
-            {
-              "text": "沒有喔會補齊",
-              "score": -33.4801
+              "score": -29.8844
             },
             {
               "text": "沒有喔回不起",
-              "score": -33.6961
+              "score": -30.4158
             },
             {
-              "text": "沒有喔匯不起",
-              "score": -33.697
+              "text": "沒有喔悔不起",
+              "score": -30.9006
             },
             {
               "text": "沒有喔揮不起",
-              "score": -34.6645
+              "score": -31.0794
+            },
+            {
+              "text": "沒有喔匯不起",
+              "score": -31.9311
             }
           ]
         },
@@ -88,35 +88,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -37926.2305,
-          "last_logits_l2": 504.1515,
+          "last_logits_sum": -35227.4062,
+          "last_logits_l2": 491.3299,
           "last_logits_top5_ids": [
             12,
             17,
-            65,
+            62,
             10,
-            84
+            49
           ],
           "top5_candidates": [
             {
-              "text": "週末想去動物園看企鵝",
-              "score": -37.2471
+              "text": "週末想去動物園看奇噩",
+              "score": -45.3352
             },
             {
-              "text": "週末想去動物園看騎鵝",
-              "score": -44.3685
-            },
-            {
-              "text": "週末想去動物園看七惡",
-              "score": -45.0042
-            },
-            {
-              "text": "週末想去動物園看汽鵝",
-              "score": -45.7676
+              "text": "週末想去動物園看奇惡",
+              "score": -45.3487
             },
             {
               "text": "週末想去動物園看奇鵝",
-              "score": -46.568
+              "score": -45.3978
+            },
+            {
+              "text": "週末想去動物園看騎鵝",
+              "score": -45.6798
+            },
+            {
+              "text": "週末想去動物園看騎惡",
+              "score": -46.1578
             }
           ]
         },
@@ -125,35 +125,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -37926.2305,
-          "last_logits_l2": 504.1515,
+          "last_logits_sum": -35227.4062,
+          "last_logits_l2": 491.3299,
           "last_logits_top5_ids": [
             12,
             17,
-            65,
+            62,
             10,
-            84
+            49
           ],
           "top5_candidates": [
             {
               "text": "今天天氣很好",
-              "score": -13.073
+              "score": -14.6952
             },
             {
               "text": "今天天氣很豪",
-              "score": -20.8885
+              "score": -20.1307
             },
             {
               "text": "今天天氣很耗",
-              "score": -23.5164
+              "score": -23.8399
             },
             {
               "text": "今天天氣很浩",
-              "score": -23.5379
+              "score": -23.9494
             },
             {
-              "text": "近天天氣很好",
-              "score": -24.1904
+              "text": "今天天氣很號",
+              "score": -26.1849
             }
           ]
         },
@@ -162,40 +162,40 @@
           "prefix_ids": [
             1,
             39,
-            556,
+            554,
             55,
-            37,
+            36,
             5
           ],
-          "last_logits_sum": -52752.1797,
-          "last_logits_l2": 691.5425,
+          "last_logits_sum": -49630.6641,
+          "last_logits_l2": 661.4697,
           "last_logits_top5_ids": [
             12,
-            21,
             2,
-            31,
+            20,
+            4,
             14
           ],
           "top5_candidates": [
             {
               "text": "我們去買一杯珍奶吧",
-              "score": -28.747
+              "score": -30.7765
             },
             {
               "text": "我們去買一杯珍奶把",
-              "score": -31.4132
+              "score": -31.8736
             },
             {
               "text": "我們去買一杯珍奶芭",
-              "score": -32.3047
+              "score": -33.6042
             },
             {
               "text": "我們去買一杯珍奶巴",
-              "score": -32.4193
+              "score": -34.0147
             },
             {
-              "text": "我們去買一杯珍奶八",
-              "score": -32.645
+              "text": "我們去買一杯珍奶爸",
+              "score": -35.1936
             }
           ]
         },
@@ -204,35 +204,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -37926.2305,
-          "last_logits_l2": 504.1515,
+          "last_logits_sum": -35227.4062,
+          "last_logits_l2": 491.3299,
           "last_logits_top5_ids": [
             12,
             17,
-            65,
+            62,
             10,
-            84
+            49
           ],
           "top5_candidates": [
             {
-              "text": "這個雙拼輸入法超順手",
-              "score": -45.5499
-            },
-            {
               "text": "這個雙頻輸入法超順手",
-              "score": -45.6343
+              "score": -45.5057
             },
             {
-              "text": "這個雙頻輸入法抄順手",
-              "score": -52.1973
+              "text": "這個雙拼輸入法超順手",
+              "score": -49.8623
             },
             {
-              "text": "這個雙頻輸入法超瞬手",
-              "score": -52.3793
+              "text": "這個雙頻輸入閥超順手",
+              "score": -52.4949
             },
             {
-              "text": "這個雙拼輸入法超瞬手",
-              "score": -52.5602
+              "text": "這個雙頻輸入法超順受",
+              "score": -53.3081
+            },
+            {
+              "text": "這個雙頻輸入法超順收",
+              "score": -53.5989
             }
           ]
         }
@@ -244,7 +244,7 @@
         "quant_type": 1,
         "group_size": 32,
         "config": {
-          "vocab_size": 7996,
+          "vocab_size": 7768,
           "d_model": 512,
           "n_layers": 8,
           "n_heads": 8,
@@ -262,35 +262,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -44748.7148,
-          "last_logits_l2": 583.1892,
+          "last_logits_sum": -43585.3711,
+          "last_logits_l2": 576.6587,
           "last_logits_top5_ids": [
             12,
             17,
             10,
-            65,
-            9
+            62,
+            14
           ],
           "top5_candidates": [
             {
+              "text": "沒有喔揮不起",
+              "score": -32.5847
+            },
+            {
               "text": "沒有喔會不起",
-              "score": -32.4902
+              "score": -33.1813
             },
             {
               "text": "沒有喔回不起",
-              "score": -33.1758
+              "score": -33.5979
             },
             {
-              "text": "沒有喔會補齊",
-              "score": -33.7198
+              "text": "沒有喔會不騎",
+              "score": -33.9981
             },
             {
-              "text": "沒有喔會不期",
-              "score": -34.5789
-            },
-            {
-              "text": "沒有喔灰不起",
-              "score": -35.0921
+              "text": "沒有喔惠不起",
+              "score": -34.6973
             }
           ]
         },
@@ -299,35 +299,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -44748.7148,
-          "last_logits_l2": 583.1892,
+          "last_logits_sum": -43585.3711,
+          "last_logits_l2": 576.6587,
           "last_logits_top5_ids": [
             12,
             17,
             10,
-            65,
-            9
+            62,
+            14
           ],
           "top5_candidates": [
             {
-              "text": "週末想去動物園看企鵝",
-              "score": -34.1272
+              "text": "週末想去動物園看騎鵝",
+              "score": -39.9266
             },
             {
-              "text": "週末想去動物園看騎鵝",
-              "score": -42.708
+              "text": "週末想去動物園看奇惡",
+              "score": -41.0757
+            },
+            {
+              "text": "週末想去動物園看奇鵝",
+              "score": -41.4139
             },
             {
               "text": "週末想去動物園看齊俄",
-              "score": -44.0266
+              "score": -42.0677
             },
             {
-              "text": "週末想去動物園看汽鵝",
-              "score": -44.3974
-            },
-            {
-              "text": "週末想去動物園看七惡",
-              "score": -44.5682
+              "text": "週末想去動物園看齊厄",
+              "score": -42.2008
             }
           ]
         },
@@ -336,35 +336,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -44748.7148,
-          "last_logits_l2": 583.1892,
+          "last_logits_sum": -43585.3711,
+          "last_logits_l2": 576.6587,
           "last_logits_top5_ids": [
             12,
             17,
             10,
-            65,
-            9
+            62,
+            14
           ],
           "top5_candidates": [
             {
               "text": "今天天氣很好",
-              "score": -13.5388
+              "score": -14.0335
             },
             {
               "text": "今天天氣很豪",
-              "score": -20.1185
-            },
-            {
-              "text": "近天天氣很好",
-              "score": -22.5557
-            },
-            {
-              "text": "今天天氣很耗",
-              "score": -24.145
+              "score": -21.6664
             },
             {
               "text": "今天天氣很浩",
-              "score": -24.2104
+              "score": -23.7076
+            },
+            {
+              "text": "今天天氣很耗",
+              "score": -24.0547
+            },
+            {
+              "text": "近天天氣很好",
+              "score": -25.3921
             }
           ]
         },
@@ -373,40 +373,40 @@
           "prefix_ids": [
             1,
             39,
-            556,
+            554,
             55,
-            37,
+            36,
             5
           ],
-          "last_logits_sum": -51637.3672,
-          "last_logits_l2": 684.5648,
+          "last_logits_sum": -48446.3672,
+          "last_logits_l2": 644.2185,
           "last_logits_top5_ids": [
             12,
             2,
-            31,
-            21,
-            4
+            4,
+            20,
+            9
           ],
           "top5_candidates": [
             {
               "text": "我們去買一杯珍奶吧",
-              "score": -28.4451
+              "score": -28.6469
             },
             {
               "text": "我們去買一杯珍奶把",
-              "score": -31.5582
+              "score": -31.6599
             },
             {
               "text": "我們去買一杯珍奶芭",
-              "score": -31.9067
+              "score": -32.2881
             },
             {
-              "text": "我們去買一杯珍奶八",
-              "score": -32.2885
+              "text": "我們去買一杯珍奶爸",
+              "score": -32.6207
             },
             {
               "text": "我們去買一杯珍奶巴",
-              "score": -32.6691
+              "score": -33.4225
             }
           ]
         },
@@ -415,35 +415,35 @@
           "prefix_ids": [
             1
           ],
-          "last_logits_sum": -44748.7148,
-          "last_logits_l2": 583.1892,
+          "last_logits_sum": -43585.3711,
+          "last_logits_l2": 576.6587,
           "last_logits_top5_ids": [
             12,
             17,
             10,
-            65,
-            9
+            62,
+            14
           ],
           "top5_candidates": [
             {
-              "text": "這個雙拼輸入法超順手",
-              "score": -42.8116
-            },
-            {
               "text": "這個雙頻輸入法超順手",
-              "score": -43.5442
+              "score": -47.0481
             },
             {
-              "text": "這個雙頻輸入法超瞬手",
-              "score": -50.5524
+              "text": "這個雙拼輸入法超順手",
+              "score": -47.5042
             },
             {
-              "text": "這個雙拼輸入法超瞬手",
-              "score": -50.661
+              "text": "這個雙頻輸入法超順收",
+              "score": -55.6452
             },
             {
-              "text": "這個雙頻輸入法超舜手",
-              "score": -51.1531
+              "text": "這個雙頻輸入法超順首",
+              "score": -55.8356
+            },
+            {
+              "text": "這個雙頻輸入法抄順手",
+              "score": -56.0814
             }
           ]
         }

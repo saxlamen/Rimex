@@ -19,6 +19,12 @@ from rimex.decoder import BeamSearchDecoder
 from rimex.model import RimexConfig, RimexLM
 from rimex.shuangpin import pinyin_to_xiaohe
 from rimex.tokenizer import CharTokenizer
+from rimex.v2_assets_ext import (
+    build_english_wordlist,
+    build_toned_xiaohe_index,
+    serialize_english_wordlist_binary,
+    serialize_toned_xiaohe_index,
+)
 
 RMX1_MAGIC = b"RMX1"
 RMX1_VERSION = 1
@@ -30,9 +36,11 @@ _RMX1_HEADER_FMT = "<4s11I2f2I"
 _RMX1_HEADER_SIZE = struct.calcsize(_RMX1_HEADER_FMT)  # 64 bytes
 
 RMXA_MAGIC = b"RMXA"
-RMXA_VERSION = 1
+RMXA_VERSION = 2
 _RMXA_HEADER_FMT = "<4s15I"
 _RMXA_HEADER_SIZE = struct.calcsize(_RMXA_HEADER_FMT)  # 64 bytes
+_RMXA_V2_DIR_FMT = "<4I"
+_RMXA_V2_DIR_SIZE = struct.calcsize(_RMXA_V2_DIR_FMT)  # 16 bytes
 
 _Q8_DTYPE = np.dtype([("scale", "<f2"), ("qs", "i1", (GROUP_SIZE,))])
 _Q4_DTYPE = np.dtype([("scale", "<f2"), ("qs", "u1", (GROUP_SIZE // 2,))])
@@ -431,10 +439,29 @@ def export_assets_rmxa(
         r_cur += len(rb)
     sec4_bytes = b"".join(rare_code_records) + b"".join(rare_blobs)
 
+    # Section 5 & 6 (RMXA v2): Toned Xiaohe Index (for Zhuyin) + 8,000-word English Binary Dict
+    train_txt_path = data_dir / "train.txt"
+    toned_index = build_toned_xiaohe_index(
+        tokenizer.itos,
+        train_sample_path=train_txt_path if train_txt_path.exists() else None,
+        max_sample_lines=150_000,
+    )
+    sec5_bytes = serialize_toned_xiaohe_index(toned_index)
+
+    en_entries = build_english_wordlist(
+        target_size=8000,
+        train_sample_path=train_txt_path if train_txt_path.exists() else None,
+        max_corpus_lines=150_000,
+    )
+    sec6_bytes = serialize_english_wordlist_binary(en_entries)
+
     sec1_off = _RMXA_HEADER_SIZE
     sec2_off = sec1_off + len(sec1_bytes)
     sec3_off = sec2_off + len(sec2_bytes)
     sec4_off = sec3_off + len(sec3_bytes)
+    ext_off = sec4_off + len(sec4_bytes)
+    sec5_off = ext_off + _RMXA_V2_DIR_SIZE
+    sec6_off = sec5_off + len(sec5_bytes)
 
     header = struct.pack(
         _RMXA_HEADER_FMT,
@@ -453,8 +480,9 @@ def export_assets_rmxa(
         len(sec2_bytes),
         len(sec3_bytes),
         len(sec4_bytes),
-        0,
+        ext_off,
     )
+    v2_dir = struct.pack(_RMXA_V2_DIR_FMT, sec5_off, len(sec5_bytes), sec6_off, len(sec6_bytes))
     assert len(header) == 64
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -464,9 +492,13 @@ def export_assets_rmxa(
         f.write(sec2_bytes)
         f.write(sec3_bytes)
         f.write(sec4_bytes)
+        f.write(v2_dir)
+        f.write(sec5_bytes)
+        f.write(sec6_bytes)
 
     return {
         "out_path": str(out_path),
+        "version": RMXA_VERSION,
         "total_bytes": out_path.stat().st_size,
         "total_mb": round(out_path.stat().st_size / (1024 * 1024), 3),
         "vocab_size": tokenizer.vocab_size,
@@ -475,12 +507,16 @@ def export_assets_rmxa(
         "n_phrases": len(sorted_phrases),
         "n_rare_codes": len(rare_table),
         "n_rare_chars": rare_char_count,
+        "n_toned_buckets": len(toned_index),
+        "n_english_words": len(en_entries),
         "section_bytes": {
             "header": _RMXA_HEADER_SIZE,
             "sec1_vocab": len(sec1_bytes),
             "sec2_xiaohe_index_priors": len(sec2_bytes),
             "sec3_essay_phrases": len(sec3_bytes),
             "sec4_rare_hanzi": len(sec4_bytes),
+            "sec5_toned_index": len(sec5_bytes),
+            "sec6_english_dict": len(sec6_bytes),
         },
     }
 
@@ -495,6 +531,14 @@ class RmxAssets:
     _phrase_offsets: np.ndarray
     _phrase_weights: np.ndarray
     _phrase_blob: bytes
+    toned_index: dict[tuple[str, int], list[int]] = None  # type: ignore[assignment]
+    english_words: list[tuple[str, int]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.toned_index is None:
+            self.toned_index = {}
+        if self.english_words is None:
+            self.english_words = []
 
     def lookup_phrase_binary(self, phrase: str) -> Optional[float]:
         """Zero-allocation style binary search directly on sorted Section 3 UTF-8 bytes."""
@@ -535,9 +579,9 @@ def load_assets_rmxa(rmxa_path: Path) -> RmxAssets:
         sec2_len,
         sec3_len,
         sec4_len,
-        _r0,
+        ext_off,
     ) = fields
-    if magic != RMXA_MAGIC or version != RMXA_VERSION:
+    if magic != RMXA_MAGIC or version not in (1, 2):
         raise ValueError(f"Invalid RMXA header: magic={magic!r}, version={version}")
 
     # Section 1: Vocab
@@ -591,6 +635,35 @@ def load_assets_rmxa(rmxa_path: Path) -> RmxAssets:
         code_b, _pad, byte_off, byte_len = struct.unpack_from("<2sHII", sec4, i * 12)
         rare_hanzi[code_b.decode("ascii")] = r_blob[byte_off : byte_off + byte_len].decode("utf-8")
 
+    # Section 5 & 6 (optional v2 extension)
+    toned_index: dict[tuple[str, int], list[int]] = {}
+    english_words: list[tuple[str, int]] = []
+    if version >= 2 and ext_off > 0 and ext_off + _RMXA_V2_DIR_SIZE <= len(raw):
+        sec5_off, sec5_len, sec6_off, sec6_len = struct.unpack_from(_RMXA_V2_DIR_FMT, raw, ext_off)
+        if sec5_len >= 4 and sec5_off + sec5_len <= len(raw):
+            sec5 = raw[sec5_off : sec5_off + sec5_len]
+            n_toned = struct.unpack_from("<I", sec5, 0)[0]
+            pos = 4
+            for _ in range(n_toned):
+                code_b = sec5[pos : pos + 2].decode("ascii")
+                tone = sec5[pos + 2]
+                t_cnt = struct.unpack_from("<H", sec5, pos + 3)[0]
+                pos += 5
+                tids = list(struct.unpack_from(f"<{t_cnt}I", sec5, pos))
+                pos += t_cnt * 4
+                toned_index[(code_b, tone)] = tids
+        if sec6_len >= 4 and sec6_off + sec6_len <= len(raw):
+            sec6 = raw[sec6_off : sec6_off + sec6_len]
+            n_en = struct.unpack_from("<I", sec6, 0)[0]
+            pos = 4
+            for _ in range(n_en):
+                wlen = sec6[pos]
+                freq = struct.unpack_from("<H", sec6, pos + 1)[0]
+                pos += 3
+                word = sec6[pos : pos + wlen].decode("ascii")
+                pos += wlen
+                english_words.append((word, freq))
+
     return RmxAssets(
         vocab_itos=vocab_itos,
         xiaohe_index=xiaohe_index,
@@ -600,6 +673,8 @@ def load_assets_rmxa(rmxa_path: Path) -> RmxAssets:
         _phrase_offsets=p_offsets,
         _phrase_weights=p_weights,
         _phrase_blob=p_blob,
+        toned_index=toned_index,
+        english_words=english_words,
     )
 
 

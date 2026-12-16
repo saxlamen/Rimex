@@ -1,5 +1,6 @@
 //! High-DPI GDI floating candidate bar (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
 
+use rimex_core::schemes::InputScheme;
 use rimex_core::session::{SessionContext, SessionStatus};
 
 use crate::win32::*;
@@ -17,6 +18,8 @@ pub struct CandidateBarState {
     pub ascii_mode: bool,
     pub incognito: bool,
     pub typo_tolerance: bool,
+    pub scheme: InputScheme,
+    pub selecting_candidates: bool,
     pub dark_theme: bool,
     pub model_label: String,
 }
@@ -34,6 +37,8 @@ impl CandidateBarState {
         self.ascii_mode = st.ascii_mode;
         self.incognito = st.incognito;
         self.typo_tolerance = st.typo_tolerance;
+        self.scheme = st.scheme;
+        self.selecting_candidates = st.selecting_candidates;
         self.dark_theme = dark_theme;
         self.model_label = model_label.to_string();
     }
@@ -205,11 +210,38 @@ impl CandidateWindow {
         (sz.x, sz.y)
     }
 
+    fn should_use_vertical(&self, state: &CandidateBarState, hdc: HDC) -> (bool, i32, i32, i32) {
+        let s = self.dpi_scale;
+        let mut horiz_w = 0i32;
+        let mut max_chip_w = 0i32;
+        let mut row_h = (24.0 * s) as i32;
+        let mut any_long = false;
+
+        for (i, (txt, rare)) in state.candidates.iter().enumerate() {
+            if txt.chars().count() >= 6 {
+                any_long = true;
+            }
+            let mark = if *rare { "*" } else { "" };
+            let chip = format!("{}.{txt}{mark}", i + 1);
+            let (cw, ch) = self.measure_text(hdc, self.font_main, &chip);
+            horiz_w += cw + (18.0 * s) as i32;
+            max_chip_w = max_chip_w.max(cw + (16.0 * s) as i32);
+            row_h = row_h.max(ch + (6.0 * s) as i32);
+        }
+        if state.candidates.is_empty() {
+            horiz_w = (120.0 * s) as i32;
+            max_chip_w = (120.0 * s) as i32;
+        }
+        let vertical = !state.candidates.is_empty() && (any_long || horiz_w > (720.0 * s) as i32);
+        (vertical, horiz_w, max_chip_w, row_h)
+    }
+
     fn measure_window_size(&self, state: &CandidateBarState) -> (i32, i32) {
         let s = self.dpi_scale;
         let pad_x = (12.0 * s) as i32;
         let pad_y = (8.0 * s) as i32;
         let gap = (6.0 * s) as i32;
+        let row_gap = (3.0 * s) as i32;
 
         let hdc = unsafe { GetDC(self.hwnd) };
         if hdc == 0 {
@@ -217,30 +249,35 @@ impl CandidateWindow {
         }
         let header_line = self.format_header_text(state);
         let (hw, hh) = self.measure_text(hdc, self.font_small, &header_line);
-
-        let mut row_w = 0i32;
-        let mut row_h = (22.0 * s) as i32;
-        for (i, (txt, rare)) in state.candidates.iter().enumerate() {
-            let mark = if *rare { "*" } else { "" };
-            let chip = format!("{}.{txt}{mark}", i + 1);
-            let (cw, ch) = self.measure_text(hdc, self.font_main, &chip);
-            row_w += cw + (18.0 * s) as i32;
-            row_h = row_h.max(ch + (6.0 * s) as i32);
-        }
-        if state.candidates.is_empty() {
-            row_w = (120.0 * s) as i32;
-        }
+        let (vertical, horiz_w, max_chip_w, row_h) = self.should_use_vertical(state, hdc);
         unsafe {
             ReleaseDC(self.hwnd, hdc);
         }
 
-        let w = (hw.max(row_w) + pad_x * 2).clamp((240.0 * s) as i32, (860.0 * s) as i32);
-        let h = pad_y * 2 + hh.max((18.0 * s) as i32) + gap + row_h;
-        (w, h)
+        let hdr_h = hh.max((18.0 * s) as i32);
+        if vertical {
+            let n = state.candidates.len() as i32;
+            let content_w = hw.max(max_chip_w) + pad_x * 2;
+            let w = content_w.clamp((260.0 * s) as i32, (920.0 * s) as i32);
+            let h = pad_y * 2 + hdr_h + gap + n * row_h + (n - 1).max(0) * row_gap;
+            (w, h)
+        } else {
+            let w = (hw.max(horiz_w) + pad_x * 2).clamp((240.0 * s) as i32, (860.0 * s) as i32);
+            let h = pad_y * 2 + hdr_h + gap + row_h;
+            (w, h)
+        }
     }
 
     fn format_header_text(&self, state: &CandidateBarState) -> String {
-        let mode = if state.ascii_mode { "英" } else { "中" };
+        let mode = if state.ascii_mode {
+            "英"
+        } else {
+            match state.scheme {
+                InputScheme::Xiaohe => "中|雙",
+                InputScheme::Zhuyin => "中|注",
+                InputScheme::Quanpin => "中|全",
+            }
+        };
         let mut out = format!("[{mode}] {}", state.raw_keys);
         if !state.preedit.is_empty() && state.preedit != state.raw_keys {
             out.push_str(&format!("  ({})", state.preedit));
@@ -249,10 +286,13 @@ impl CandidateWindow {
             let total_pages = (state.total_candidates + state.page_size - 1) / state.page_size;
             out.push_str(&format!("  {}/{}", state.page + 1, total_pages));
         }
+        if state.selecting_candidates {
+            out.push_str("  [選字]");
+        }
         if state.incognito {
             out.push_str("  [無痕]");
         }
-        if state.typo_tolerance {
+        if state.typo_tolerance && state.scheme != InputScheme::Zhuyin {
             out.push_str("  [容錯]");
         }
         out
@@ -428,52 +468,100 @@ impl CandidateWindow {
             SelectObject(hdc, old_f);
         }
 
-        let mut cur_x = pad_x;
-        let row_top = hdr_rc.bottom + (5.0 * s) as i32;
-        let row_bot = h - pad_y;
+        let (vertical, _, _, row_h) = self.should_use_vertical(state, hdc);
+        let row_gap = (3.0 * s) as i32;
+        let chip_pad = (6.0 * s) as i32;
 
-        for (idx, (txt, rare)) in state.candidates.iter().enumerate() {
-            let mark = if *rare { "*" } else { "" };
-            let chip = format!("{}.{txt}{mark}", idx + 1);
-            let (cw, _) = self.measure_text(hdc, self.font_main, &chip);
-            let chip_pad = (6.0 * s) as i32;
-            let box_w = cw + chip_pad * 2;
-            let is_hi = idx == state.highlighted;
+        if vertical {
+            let mut cur_y = hdr_rc.bottom + (6.0 * s) as i32;
+            for (idx, (txt, rare)) in state.candidates.iter().enumerate() {
+                let mark = if *rare { "*" } else { "" };
+                let chip = format!("{}.{txt}{mark}", idx + 1);
+                let is_hi = idx == state.highlighted;
+                let r_bot = cur_y + row_h;
 
-            if is_hi {
-                unsafe {
-                    let hi_br = CreateSolidBrush(hi_bg);
-                    let hi_pen = CreatePen(PS_SOLID, 1, hi_bg);
-                    let old_p = SelectObject(hdc, hi_pen);
-                    let old_b = SelectObject(hdc, hi_br);
-                    RoundRect(hdc, cur_x, row_top, cur_x + box_w, row_bot, 6, 6);
-                    SelectObject(hdc, old_p);
-                    SelectObject(hdc, old_b);
-                    DeleteObject(hi_pen);
-                    DeleteObject(hi_br);
+                if is_hi {
+                    unsafe {
+                        let hi_br = CreateSolidBrush(hi_bg);
+                        let hi_pen = CreatePen(PS_SOLID, 1, hi_bg);
+                        let old_p = SelectObject(hdc, hi_pen);
+                        let old_b = SelectObject(hdc, hi_br);
+                        RoundRect(hdc, pad_x, cur_y, w - pad_x, r_bot, 6, 6);
+                        SelectObject(hdc, old_p);
+                        SelectObject(hdc, old_b);
+                        DeleteObject(hi_pen);
+                        DeleteObject(hi_br);
+                    }
                 }
-            }
 
-            let mut chip_rc = RECT {
-                left: cur_x + chip_pad,
-                top: row_top,
-                right: cur_x + box_w - chip_pad,
-                bottom: row_bot,
-            };
-            let chip_w: Vec<u16> = chip.encode_utf16().collect();
-            unsafe {
-                let old_f = SelectObject(hdc, self.font_main);
-                SetTextColor(hdc, if is_hi { hi_fg } else { text_col });
-                DrawTextW(
-                    hdc,
-                    chip_w.as_ptr(),
-                    chip_w.len() as i32,
-                    &mut chip_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                SelectObject(hdc, old_f);
+                let mut chip_rc = RECT {
+                    left: pad_x + chip_pad,
+                    top: cur_y,
+                    right: w - pad_x - chip_pad,
+                    bottom: r_bot,
+                };
+                let chip_w: Vec<u16> = chip.encode_utf16().collect();
+                unsafe {
+                    let old_f = SelectObject(hdc, self.font_main);
+                    SetTextColor(hdc, if is_hi { hi_fg } else { text_col });
+                    DrawTextW(
+                        hdc,
+                        chip_w.as_ptr(),
+                        chip_w.len() as i32,
+                        &mut chip_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    SelectObject(hdc, old_f);
+                }
+                cur_y = r_bot + row_gap;
             }
-            cur_x += box_w + (6.0 * s) as i32;
+        } else {
+            let mut cur_x = pad_x;
+            let row_top = hdr_rc.bottom + (5.0 * s) as i32;
+            let row_bot = h - pad_y;
+
+            for (idx, (txt, rare)) in state.candidates.iter().enumerate() {
+                let mark = if *rare { "*" } else { "" };
+                let chip = format!("{}.{txt}{mark}", idx + 1);
+                let (cw, _) = self.measure_text(hdc, self.font_main, &chip);
+                let box_w = cw + chip_pad * 2;
+                let is_hi = idx == state.highlighted;
+
+                if is_hi {
+                    unsafe {
+                        let hi_br = CreateSolidBrush(hi_bg);
+                        let hi_pen = CreatePen(PS_SOLID, 1, hi_bg);
+                        let old_p = SelectObject(hdc, hi_pen);
+                        let old_b = SelectObject(hdc, hi_br);
+                        RoundRect(hdc, cur_x, row_top, cur_x + box_w, row_bot, 6, 6);
+                        SelectObject(hdc, old_p);
+                        SelectObject(hdc, old_b);
+                        DeleteObject(hi_pen);
+                        DeleteObject(hi_br);
+                    }
+                }
+
+                let mut chip_rc = RECT {
+                    left: cur_x + chip_pad,
+                    top: row_top,
+                    right: cur_x + box_w - chip_pad,
+                    bottom: row_bot,
+                };
+                let chip_w: Vec<u16> = chip.encode_utf16().collect();
+                unsafe {
+                    let old_f = SelectObject(hdc, self.font_main);
+                    SetTextColor(hdc, if is_hi { hi_fg } else { text_col });
+                    DrawTextW(
+                        hdc,
+                        chip_w.as_ptr(),
+                        chip_w.len() as i32,
+                        &mut chip_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    SelectObject(hdc, old_f);
+                }
+                cur_x += box_w + (6.0 * s) as i32;
+            }
         }
 
         unsafe {

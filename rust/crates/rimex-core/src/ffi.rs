@@ -193,8 +193,15 @@ pub extern "C" fn rimex_get_status(
     let s = unsafe { &*session };
     let st = s.ime.get_status();
     let json = format!(
-        "{{\"ascii_mode\":{},\"composing\":{},\"context_len\":{},\"incognito\":{},\"typo_tolerance\":{}}}",
-        st.ascii_mode, st.composing, st.context_len, st.incognito, st.typo_tolerance
+        "{{\"ascii_mode\":{},\"composing\":{},\"context_len\":{},\"incognito\":{},\"typo_tolerance\":{},\"scheme\":\"{}\",\"selecting_candidates\":{},\"auto_space_en\":{}}}",
+        st.ascii_mode,
+        st.composing,
+        st.context_len,
+        st.incognito,
+        st.typo_tolerance,
+        st.scheme.as_str(),
+        st.selecting_candidates,
+        st.auto_space_en
     );
     write_c_string(&json, out_buf, buf_cap)
 }

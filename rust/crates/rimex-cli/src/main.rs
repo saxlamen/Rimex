@@ -9,10 +9,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rimex_core::decoder::{BeamSearchDecoder, Candidate, RollingContextSession};
+use rimex_core::english::apply_auto_space_en;
 use rimex_core::format::{RmxAssets, RmxModelWeights};
 use rimex_core::memory::FastMemory;
 use rimex_core::model::{KvCache, RimexEngine, Workspace};
-use rimex_core::shuangpin::{is_valid_xiaohe, segment_xiaohe};
+use rimex_core::schemes::{
+    is_valid_quanpin_stream, parse_zhuyin_stream, segment_quanpin, InputScheme,
+};
+use rimex_core::shuangpin::is_valid_xiaohe;
 
 // ============================================================================
 // Minimal zero-dependency JSON parser (RFC 8259 subset)
@@ -303,6 +307,7 @@ struct BenchItem {
     context: String,
     target: String,
     xiaohe: String,
+    zhuyin: Option<String>,
     source: String,
 }
 
@@ -332,6 +337,10 @@ fn load_benchmark(path: &Path) -> Result<Vec<BenchItem>, String> {
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("Missing xiaohe at line {}", idx + 1))?
             .to_string();
+        let zhuyin = val
+            .get("zhuyin")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let source = val
             .get("source")
             .and_then(|v| v.as_str())
@@ -342,6 +351,7 @@ fn load_benchmark(path: &Path) -> Result<Vec<BenchItem>, String> {
             context,
             target,
             xiaohe,
+            zhuyin,
             source,
         });
     }
@@ -511,10 +521,54 @@ struct EvalStats {
     by_source: BTreeMap<String, (usize, usize, usize, usize, usize)>, // (items, top1, top5, chars, char_ok)
 }
 
+fn decode_bench_item(
+    decoder: &BeamSearchDecoder,
+    item: &BenchItem,
+    scheme: InputScheme,
+    beam_size: usize,
+    typo_tolerance: bool,
+) -> Result<Vec<Candidate>, String> {
+    match scheme {
+        InputScheme::Xiaohe => {
+            decoder.decode(&item.xiaohe, &item.context, beam_size, 5, typo_tolerance, false, None)
+        }
+        InputScheme::Zhuyin => {
+            let zy = item
+                .zhuyin
+                .as_deref()
+                .ok_or_else(|| format!("Benchmark item {} missing 'zhuyin' field", item.id))?;
+            let (syls, _) = parse_zhuyin_stream(zy);
+            if syls.is_empty() {
+                return Err(format!("No valid Zhuyin syllables parsed for item {} ({zy})", item.id));
+            }
+            let codes: Vec<[u8; 2]> = syls.iter().map(|s| s.code).collect();
+            let tones: Vec<u8> = syls.iter().map(|s| s.tone).collect();
+            decoder.decode_syllables(
+                &codes,
+                Some(&tones),
+                &item.context,
+                beam_size,
+                5,
+                false,
+                false,
+                None,
+            )
+        }
+        InputScheme::Quanpin => {
+            let (codes, rem) = segment_quanpin(&item.xiaohe);
+            if !rem.is_empty() || codes.is_empty() {
+                return Err(format!("Cannot segment Quanpin for item {}", item.id));
+            }
+            decoder.decode_syllables(&codes, None, &item.context, beam_size, 5, false, false, None)
+        }
+    }
+}
+
 fn eval_single_model(
     model_path: &Path,
     assets: &Arc<RmxAssets>,
     items: &[BenchItem],
+    scheme: InputScheme,
     beam_size: usize,
     threads: usize,
     prior_weight: f32,
@@ -533,7 +587,17 @@ fn eval_single_model(
         prior_weight,
         lexicon_weight,
     );
-    decoder.set_preference("喔", 2.0);
+    for (ch, b) in [
+        ("喔", 1.5),
+        ("哦", -1.5),
+        ("欸", 1.5),
+        ("誒", -2.0),
+        ("臺", -1.5),
+        ("裏", -2.0),
+        ("着", -2.0),
+    ] {
+        decoder.set_preference(ch, b);
+    }
 
     let slice = match limit {
         Some(n) if n < items.len() => &items[..n],
@@ -542,7 +606,7 @@ fn eval_single_model(
 
     // Warmup 1 call so threadpool & cache pages are hot
     if let Some(first) = slice.first() {
-        let _ = decoder.decode(&first.xiaohe, &first.context, beam_size, 5, typo_tolerance, false, None);
+        let _ = decode_bench_item(&decoder, first, scheme, beam_size, typo_tolerance);
     }
 
     let mut stats = EvalStats {
@@ -566,15 +630,7 @@ fn eval_single_model(
 
     let t0 = Instant::now();
     for item in slice {
-        let cands = decoder.decode(
-            &item.xiaohe,
-            &item.context,
-            beam_size,
-            5,
-            typo_tolerance,
-            false,
-            None,
-        )?;
+        let cands = decode_bench_item(&decoder, item, scheme, beam_size, typo_tolerance)?;
         let top1_text = cands.first().map(|c| c.text.as_str()).unwrap_or("");
         let top1_hit = top1_text == item.target;
         let top5_hit = cands.iter().any(|c| c.text == item.target);
@@ -691,6 +747,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let mut prior_weight = 0.6f32;
     let mut lexicon_weight = 0.4f32;
     let mut typo_tolerance = false;
+    let mut scheme = InputScheme::Xiaohe;
     let mut limit: Option<usize> = None;
 
     let mut i = 0;
@@ -732,6 +789,11 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 lexicon_weight = args[i + 1].parse().unwrap_or(0.4);
                 i += 2;
             }
+            "--scheme" if i + 1 < args.len() => {
+                scheme = InputScheme::from_str_lossy(&args[i + 1])
+                    .ok_or_else(|| format!("Unknown scheme: {}", args[i + 1]))?;
+                i += 2;
+            }
             "--typo" => {
                 typo_tolerance = true;
                 i += 1;
@@ -749,8 +811,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let assets_load_ms = t_assets.elapsed().as_secs_f64() * 1000.0;
     let items = load_benchmark(&benchmark_path)?;
     println!(
-        "Loaded benchmark {:?} ({} items), assets {:?} ({:.1} ms, beam={}, threads={}, prior={:.2}, lex={:.2})",
-        benchmark_path, items.len(), assets_path, assets_load_ms, beam_size, threads, prior_weight, lexicon_weight
+        "Loaded benchmark {:?} ({} items), assets {:?} ({:.1} ms, scheme={}, beam={}, threads={}, prior={:.2}, lex={:.2})",
+        benchmark_path, items.len(), assets_path, assets_load_ms, scheme.as_str(), beam_size, threads, prior_weight, lexicon_weight
     );
 
     if threads_sweep {
@@ -765,6 +827,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                     p,
                     &assets,
                     &items,
+                    scheme,
                     beam_size,
                     th,
                     prior_weight,
@@ -796,6 +859,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 p,
                 &assets,
                 &items,
+                scheme,
                 beam_size,
                 threads,
                 prior_weight,
@@ -810,6 +874,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             &model_path,
             &assets,
             &items,
+            scheme,
             beam_size,
             threads,
             prior_weight,
@@ -842,7 +907,7 @@ fn split_clauses(line: &str) -> Vec<(String, String)> {
     let mut parts = Vec::new();
     let mut cur_keys = String::new();
     for ch in line.chars() {
-        if ch.is_ascii_alphabetic() {
+        if ch.is_ascii_alphabetic() || ch == '\'' {
             cur_keys.push(ch.to_ascii_lowercase());
         } else if ch.is_whitespace() {
             if !cur_keys.is_empty() {
@@ -870,6 +935,8 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let mut threads = 2usize;
     let mut incognito = false;
     let mut typo_tolerance = false;
+    let mut scheme = InputScheme::Xiaohe;
+    let mut auto_space_en = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -898,8 +965,17 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 incognito = true;
                 i += 1;
             }
+            "--scheme" if i + 1 < args.len() => {
+                scheme = InputScheme::from_str_lossy(&args[i + 1])
+                    .ok_or_else(|| format!("Unknown scheme: {}", args[i + 1]))?;
+                i += 2;
+            }
             "--typo" => {
                 typo_tolerance = true;
+                i += 1;
+            }
+            "--no-auto-space" => {
+                auto_space_en = false;
                 i += 1;
             }
             other => return Err(format!("Unknown flag for type: {other}")),
@@ -926,19 +1002,21 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let mut memory = FastMemory::new(Some(memory_path), incognito);
 
     println!(
-        "Rimex Rust Typer ready in {:.1} ms (model={}, threads={}, beam={}, incognito={}, VmRSS={:.1} MB)",
+        "Rimex Rust Typer ready in {:.1} ms (model={}, scheme={}, threads={}, beam={}, incognito={}, VmRSS={:.1} MB)",
         t0.elapsed().as_secs_f64() * 1000.0,
         model_path.display(),
+        scheme.as_str(),
         threads,
         beam_size,
         incognito,
         read_proc_rss_mb().unwrap_or(0.0)
     );
-    println!("Commands: <xiaohe> | 1-5/Enter to commit | next/prev for rare Hanzi pages | :add <keys> <phrase> | :del <phrase> | :mem | :incognito on|off | :rare <code> | :ctx | :clear | :quit");
+    println!("Commands: <keys> | 1-5/Enter to commit | next/prev | :scheme xiaohe|zhuyin|quanpin | :add <keys> <phrase> | :del <phrase> | :mem | :incognito on|off | :rare <code> | :ctx | :clear | :quit");
 
     let mut pending_cands: Vec<Candidate> = Vec::new();
     let mut pending_keys = String::new();
     let mut pending_single_clause = false;
+    let mut last_committed_char: Option<char> = None;
     let mut page = 0usize;
     let page_size = 5usize;
 
@@ -952,11 +1030,24 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        let line = line.trim();
+        let raw_line = line.trim_end_matches(&['\r', '\n'][..]);
+        let line = if scheme == InputScheme::Zhuyin && !raw_line.trim().is_empty() && !raw_line.trim_start().starts_with(':') {
+            raw_line.trim_start()
+        } else {
+            raw_line.trim()
+        };
 
         if line.is_empty() {
             if let Some(first) = pending_cands.first() {
-                let text = first.text.clone();
+                let raw_t = first.text.clone();
+                let text = if auto_space_en {
+                    apply_auto_space_en(last_committed_char, &raw_t)
+                } else {
+                    raw_t
+                };
+                if let Some(lc) = text.chars().last() {
+                    last_committed_char = Some(lc);
+                }
                 session.commit(&text)?;
                 println!("Committed: {text}");
                 pending_cands.clear();
@@ -977,8 +1068,21 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
             session.clear()?;
             pending_cands.clear();
             pending_keys.clear();
+            last_committed_char = None;
             page = 0;
             println!("Context cleared.");
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(":scheme ") {
+            if let Some(next_scheme) = InputScheme::from_str_lossy(rest) {
+                scheme = next_scheme;
+                pending_cands.clear();
+                pending_keys.clear();
+                page = 0;
+                println!("Switched scheme to: {}", scheme.as_str());
+            } else {
+                println!("Unknown scheme '{rest}' (use xiaohe, zhuyin, or quanpin)");
+            }
             continue;
         }
         if line == ":mem" {
@@ -1080,7 +1184,15 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                         rem = rest[rc.len_utf8()..].trim_start();
                     }
                 }
-                let full_commit = format!("{chosen_text}{trailing}");
+                let raw_commit = format!("{chosen_text}{trailing}");
+                let full_commit = if auto_space_en {
+                    apply_auto_space_en(last_committed_char, &raw_commit)
+                } else {
+                    raw_commit
+                };
+                if let Some(lc) = full_commit.chars().last() {
+                    last_committed_char = Some(lc);
+                }
                 session.commit(&full_commit)?;
                 println!("Committed: {full_commit}");
                 pending_cands.clear();
@@ -1092,6 +1204,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 // Decode remainder
                 if let Err(e) = decode_input_line(
                     rem,
+                    scheme,
                     &mut session,
                     &memory,
                     beam_size,
@@ -1110,6 +1223,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
 
         if let Err(e) = decode_input_line(
             line,
+            scheme,
             &mut session,
             &memory,
             beam_size,
@@ -1126,8 +1240,115 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_scheme_clause(
+    keys: &str,
+    scheme: InputScheme,
+    ctx_text: &str,
+    decoder: &BeamSearchDecoder,
+    memory: &FastMemory,
+    beam_size: usize,
+    top_k: usize,
+    typo_tolerance: bool,
+    include_rare_on_single: bool,
+) -> Result<(Vec<Candidate>, usize, bool), String> {
+    match scheme {
+        InputScheme::Xiaohe => {
+            let even_len = (keys.len() / 2) * 2;
+            let mut valid = keys.len() >= 2 && keys.len() % 2 == 0;
+            let mut syls = Vec::with_capacity(even_len / 2);
+            for chunk in keys.as_bytes()[..even_len].chunks_exact(2) {
+                let c = [chunk[0].to_ascii_lowercase(), chunk[1].to_ascii_lowercase()];
+                if !is_valid_xiaohe(c) {
+                    valid = false;
+                }
+                syls.push(c);
+            }
+            if !valid && !typo_tolerance {
+                let en = decoder.assets.english.suggest_english(keys, false, 5);
+                if !en.is_empty() {
+                    let cands = en
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, e)| Candidate {
+                            text: e.text,
+                            score: (e.freq as f32) - (i as f32) * 0.01,
+                            token_ids: Vec::new(),
+                            is_rare_fallback: false,
+                        })
+                        .collect();
+                    return Ok((cands, 1, true));
+                }
+            }
+            let cands = decoder.decode(
+                keys,
+                ctx_text,
+                beam_size,
+                top_k,
+                typo_tolerance,
+                include_rare_on_single && syls.len() == 1,
+                Some(memory),
+            )?;
+            Ok((cands, syls.len(), false))
+        }
+        InputScheme::Quanpin => {
+            let valid = is_valid_quanpin_stream(keys);
+            if !valid {
+                let en = decoder.assets.english.suggest_english(keys, false, 5);
+                if !en.is_empty() {
+                    let cands = en
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, e)| Candidate {
+                            text: e.text,
+                            score: (e.freq as f32) - (i as f32) * 0.01,
+                            token_ids: Vec::new(),
+                            is_rare_fallback: false,
+                        })
+                        .collect();
+                    return Ok((cands, 1, true));
+                }
+            }
+            let (syls, _) = segment_quanpin(keys);
+            if syls.is_empty() {
+                return Err(format!("Cannot segment Quanpin '{keys}'"));
+            }
+            let cands = decoder.decode_syllables(
+                &syls,
+                None,
+                ctx_text,
+                beam_size,
+                top_k,
+                false,
+                include_rare_on_single && syls.len() == 1,
+                Some(memory),
+            )?;
+            Ok((cands, syls.len(), false))
+        }
+        InputScheme::Zhuyin => {
+            let (syls, _) = parse_zhuyin_stream(keys);
+            if syls.is_empty() {
+                return Err(format!("Cannot parse Zhuyin '{keys}'"));
+            }
+            let codes: Vec<[u8; 2]> = syls.iter().map(|s| s.code).collect();
+            let tones: Vec<u8> = syls.iter().map(|s| s.tone).collect();
+            let cands = decoder.decode_syllables(
+                &codes,
+                Some(&tones),
+                ctx_text,
+                beam_size,
+                top_k,
+                false,
+                include_rare_on_single && codes.len() == 1,
+                Some(memory),
+            )?;
+            Ok((cands, codes.len(), false))
+        }
+    }
+}
+
 fn decode_input_line(
     line: &str,
+    scheme: InputScheme,
     session: &mut RollingContextSession,
     memory: &FastMemory,
     beam_size: usize,
@@ -1138,31 +1359,62 @@ fn decode_input_line(
     page: &mut usize,
     page_size: usize,
 ) -> Result<(), String> {
+    let t0 = Instant::now();
+    if scheme == InputScheme::Zhuyin {
+        let ctx_text = session.context_text();
+        let (cands, n_syl, _) = decode_scheme_clause(
+            line,
+            scheme,
+            &ctx_text,
+            &session.decoder,
+            memory,
+            beam_size,
+            beam_size.max(5),
+            false,
+            true,
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        *pending_cands = cands;
+        *pending_keys = line.to_string();
+        *pending_single_clause = true;
+        *page = 0;
+        println!(
+            "[{line}] ({:.2} ms, {:.2} ms/syl, {} total cands):",
+            elapsed_ms,
+            elapsed_ms / (n_syl.max(1) as f64),
+            pending_cands.len()
+        );
+        print_page(pending_cands, *page, page_size);
+        return Ok(());
+    }
+
     let clauses = split_clauses(line);
     if clauses.is_empty() {
         return Ok(());
     }
-    let t0 = Instant::now();
     if clauses.len() == 1 && clauses[0].1.is_empty() {
         let keys = &clauses[0].0;
-        let syls = segment_xiaohe(keys)?;
-        let cands = session.decode(
+        let ctx_text = session.context_text();
+        let (cands, n_syl, is_en) = decode_scheme_clause(
             keys,
+            scheme,
+            &ctx_text,
+            &session.decoder,
+            memory,
             beam_size,
             beam_size.max(5),
             typo_tolerance,
-            syls.len() == 1,
-            Some(memory),
+            true,
         )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         *pending_cands = cands;
         *pending_keys = keys.clone();
-        *pending_single_clause = true;
+        *pending_single_clause = !is_en;
         *page = 0;
         println!(
             "[{keys}] ({:.2} ms, {:.2} ms/syl, {} total cands):",
             elapsed_ms,
-            elapsed_ms / (syls.len().max(1) as f64),
+            elapsed_ms / (n_syl.max(1) as f64),
             pending_cands.len()
         );
         print_page(pending_cands, *page, page_size);
@@ -1182,17 +1434,18 @@ fn decode_input_line(
             temp_ctx.push_str(sep);
             continue;
         }
-        let syls = segment_xiaohe(keys)?;
-        total_syls += syls.len();
-        let cands = session.decoder.decode(
+        let (cands, n_syl, _) = decode_scheme_clause(
             keys,
+            scheme,
             &temp_ctx,
+            &session.decoder,
+            memory,
             beam_size,
             if is_last { beam_size.max(5) } else { 1 },
             typo_tolerance,
             false,
-            Some(memory),
         )?;
+        total_syls += n_syl;
         if is_last {
             last_cands = cands
                 .into_iter()
