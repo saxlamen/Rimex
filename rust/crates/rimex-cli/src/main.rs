@@ -747,7 +747,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let mut threads_sweep = false;
     let mut assets_path = PathBuf::from("exports/assets.rmx");
     let mut benchmark_path = PathBuf::from("data_v2/benchmark_tw_200.jsonl");
-    let mut beam_size = 12usize;
+    let mut beam_size = 14usize;
     let mut threads = 2usize;
     let mut prior_weight = 0.6f32;
     let mut lexicon_weight = 0.4f32;
@@ -781,7 +781,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--beam-size" if i + 1 < args.len() => {
-                beam_size = args[i + 1].parse().unwrap_or(12);
+                beam_size = args[i + 1].parse().unwrap_or(14);
                 i += 2;
             }
             "--threads" if i + 1 < args.len() => {
@@ -952,7 +952,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let mut model_path = PathBuf::from("exports/rimex_8m_q8.rmx");
     let mut assets_path = PathBuf::from("exports/assets.rmx");
     let mut memory_path = PathBuf::from("data/user_memory.tsv");
-    let mut beam_size = 12usize;
+    let mut beam_size = 14usize;
     let mut threads = 2usize;
     let mut incognito = false;
     let mut typo_tolerance = false;
@@ -977,7 +977,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--beam-size" if i + 1 < args.len() => {
-                beam_size = args[i + 1].parse().unwrap_or(12);
+                beam_size = args[i + 1].parse().unwrap_or(14);
                 i += 2;
             }
             "--threads" if i + 1 < args.len() => {

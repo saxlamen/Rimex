@@ -187,6 +187,20 @@ Rimex/
 
 ---
 
+## 七之三、简中语料清洗重训与 beam 调整（2026-12-17）
+
+**语境感知清洗**：对 `data_v2/train.txt`・`val.txt` 套用选择性 OpenCC `s2tw`，只转换高置信残留字「党卧于余后只占里雇为表背伙采划斗」（共 25,022 字、0.02%），**排除 干／托** 以避免 干擾→幹擾、托盤→託盤 误杀；保留 台／游／采（精采・興高采烈）／北斗／游泳 等合法正体。重建 `train.bin`・`val.bin`（UNK rate 0.004% 不变）。
+
+**重训**：26M 老师（d512/L8/H8/ffn1152, dropout 0, epochs 2）val_loss **3.2423 → 3.2314**；蒸馏 8M 学生（d256/L8/H4/KV2/ffn768）val_loss **3.4092 → 3.4026**。重新导出全部 `.rmx` + `assets.rmx` + 黄金向量。
+
+**beam 12 → 14**：重训后「悠遊卡」(yzyzka) 掉出候选——「悠」在「yz」仅排 #14，beam=12 在第一音节即剪枝。beam 提升到 14 后悠遊卡回到 #1（同步调整 GUI 默认、CLI、测试、release 与 portable ini）。benchmark（tw_200）：Top-1 62.50%→**63.00%**、Top-5 76.50%→**76.50%**、Char 93.36%→**93.77%**、latency 3.06→3.43 ms/syl。
+
+**冗余 revert**：曾尝试为悠遊卡加「实体 2 字前缀 boost」（`tw_entities.py` PREFIX_WEIGHT），实证 beam=14 单独即可修复（无前缀下悠遊卡仍 #1），故前缀改动**已 revert**，保持资产精简（essay phrases 187,326）。
+
+**验证**：Rust **27/27**、Python **40/40**、golden verify 全 PASS；悠遊卡 #1、混合英文 `今天可以用 RustDesk 來遠端操作嗎` #1、Pangu 中英自动空格均正常；`rimex-win.exe` PE 稽核通过。
+
+---
+
 ## 八、後續待辦與開源路線圖
 
 ### 短期（日常手感打磨）

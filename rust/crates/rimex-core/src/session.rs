@@ -1279,7 +1279,7 @@ mod tests {
         dec.set_preference("欸", 1.5);
         let rolling = RollingContextSession::new(dec, 128).unwrap();
         let mem = FastMemory::new(None, true);
-        ImeSession::new(rolling, mem, 12)
+        ImeSession::new(rolling, mem, 14)
     }
 
     fn select_target_with_paging(ime: &mut ImeSession, target: &str) {

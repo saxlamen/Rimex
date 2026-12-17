@@ -64,7 +64,7 @@ impl Default for RimexConfig {
             auto_space_en: true,
             zhuyin_tone_fuzzy: true,
             threads: 4,
-            beam_size: 12,
+            beam_size: 14,
             incognito: false,
             typo_tolerance: false,
             start_in_english: true,
