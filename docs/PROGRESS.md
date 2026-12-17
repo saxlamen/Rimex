@@ -166,6 +166,7 @@ Rimex/
 * **新演算法（`rust/crates/rimex-core/src/session.rs`）**：串流非法時枚舉所有合法切分「有效中文前綴 ＋ 英文區段 ＋ 有效中文後綴」，英文區段採兩層評分：Tier 1 全段精確字典命中（長度優先，`docker` 赢過 `dock`）、Tier 2 貪婪詞組覆蓋（`rustdesk` → `Rust`＋`Desk` 智慧大寫組回），取最高分切分；前綴與後綴各跑一次滾動上下文解碼後組句，Top-1 直出整句，另附前綴候選供 progressive 鎖段。
 * **新增 `is_mixed` 標記**：交錯整句候選走 final commit 路徑（永不鎖段），尾字以 `consumed_keys` 為起點附加，修正奇數鍵長重覆附加 bug（`api ` → `API` 而非 `APIi`）。
 * **CLI 同步（`rust/crates/rimex-cli`）**：`type` 模式共用 `find_interleaved_split`，實測 30 鍵整串 37 ms 出 `今天可以用RustDesk來遠端操作嗎` Top-1。
+* **中英出字內部自動空格（`apply_pangu_internal`）**：单次混合出字内部的 CJK↔拉丁边界也套用 Pangu 空格（`今天可以用RustDesk來遠端操作嗎` → `今天可以用 RustDesk 來遠端操作嗎`），与既有跨次出字空格（`apply_auto_space_en`）整合于 `finalize_commit`，幂等不重复加空格；GUI/CLI 同步生效，受 `auto_space_en` 开关控制。
 * **驗證**：Python **40/40**、Rust **26/26**（含 2 個新交錯串流整合測試）全過；`rimex-win.exe`（800 KB）PE 資安匯入表複驗通過（0 網路 DLL、0 `advapi32`、0 跨進程注入 API）。
 
 ---

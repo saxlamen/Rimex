@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rimex_core::decoder::{BeamSearchDecoder, Candidate, RollingContextSession};
-use rimex_core::english::apply_auto_space_en;
+use rimex_core::english::{apply_auto_space_en, apply_pangu_internal};
 use rimex_core::format::{RmxAssets, RmxModelWeights};
 use rimex_core::memory::FastMemory;
 use rimex_core::model::{KvCache, RimexEngine, Workspace};
@@ -1074,7 +1074,8 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
             if let Some(first) = pending_cands.first() {
                 let raw_t = first.text.clone();
                 let text = if auto_space_en {
-                    apply_auto_space_en(last_committed_char, &raw_t)
+                    let spaced = apply_pangu_internal(&raw_t);
+                    apply_auto_space_en(last_committed_char, &spaced)
                 } else {
                     raw_t
                 };
@@ -1219,7 +1220,8 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 }
                 let raw_commit = format!("{chosen_text}{trailing}");
                 let full_commit = if auto_space_en {
-                    apply_auto_space_en(last_committed_char, &raw_commit)
+                    let spaced = apply_pangu_internal(&raw_commit);
+                    apply_auto_space_en(last_committed_char, &spaced)
                 } else {
                     raw_commit
                 };

@@ -747,6 +747,34 @@ pub fn apply_auto_space_en(prev_char: Option<char>, incoming: &str) -> String {
     }
 }
 
+/// Insert Pangu-style spaces at every internal CJK Han <-> ASCII alphanumeric
+/// boundary inside a single string.
+///
+/// Example: "今天可以用RustDesk來遠端操作嗎" -> "今天可以用 RustDesk 來遠端操作嗎".
+///
+/// Existing spaces are preserved (never double-spaced), punctuation-adjacent
+/// boundaries are left untouched, and pure-ASCII input is returned unchanged,
+/// so the transform is idempotent.
+pub fn apply_pangu_internal(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(p) = prev {
+            let boundary = (is_cjk_han(p) && ch.is_ascii_alphanumeric())
+                || (p.is_ascii_alphanumeric() && is_cjk_han(ch));
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +886,28 @@ mod tests {
         // CJK -> CJK and EN -> EN stay untouched
         assert_eq!(apply_auto_space_en(Some('你'), "好"), "好");
         assert_eq!(apply_auto_space_en(Some('a'), "b"), "b");
+    }
+
+    #[test]
+    fn test_pangu_internal_spacing() {
+        // Internal CJK <-> Latin boundaries get spaced.
+        assert_eq!(
+            apply_pangu_internal("今天可以用RustDesk來遠端操作嗎"),
+            "今天可以用 RustDesk 來遠端操作嗎"
+        );
+        // Idempotent: already-spaced text stays unchanged.
+        assert_eq!(
+            apply_pangu_internal("今天可以用 RustDesk 來遠端操作嗎"),
+            "今天可以用 RustDesk 來遠端操作嗎"
+        );
+        // Pure ASCII / empty untouched.
+        assert_eq!(apply_pangu_internal("RustDesk"), "RustDesk");
+        assert_eq!(apply_pangu_internal(""), "");
+        // Punctuation-adjacent boundaries untouched.
+        assert_eq!(apply_pangu_internal("使用RustDesk."), "使用 RustDesk.");
+        // Digits count as alphanumeric.
+        assert_eq!(apply_pangu_internal("今天2024年"), "今天 2024 年");
+        // CJK <-> CJK untouched.
+        assert_eq!(apply_pangu_internal("今天操作"), "今天操作");
     }
 }

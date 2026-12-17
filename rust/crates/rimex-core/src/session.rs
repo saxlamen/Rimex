@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::decoder::{DecodeWithPrefixes, RollingContextSession};
-use crate::english::{apply_auto_space_en, EnglishEngine};
+use crate::english::{apply_auto_space_en, apply_pangu_internal, EnglishEngine};
 use crate::memory::FastMemory;
 use crate::schemes::{
     is_valid_quanpin_stream, parse_zhuyin_stream_with_options, segment_quanpin_with_spans,
@@ -691,7 +691,10 @@ impl ImeSession {
 
     fn finalize_commit(&mut self, raw_text: String) {
         let formatted = if self.auto_space_en {
-            apply_auto_space_en(self.last_committed_char, &raw_text)
+            // Pangu spacing: internal CJK<->Latin boundaries first, then the
+            // boundary against the previously committed character.
+            let internal = apply_pangu_internal(&raw_text);
+            apply_auto_space_en(self.last_committed_char, &internal)
         } else {
             raw_text
         };
@@ -1584,6 +1587,11 @@ mod tests {
         let committed = ime.take_commit().expect("mixed commit");
         let flat: String = committed.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(flat.to_lowercase(), "今天可以用rustdesk來遠端操作嗎");
+        // Pangu internal spacing between CJK and the embedded English word.
+        assert!(
+            committed.contains("可以用 RustDesk 來遠端操作嗎"),
+            "expected internal auto-spacing, got: {committed}"
+        );
     }
 
     #[test]
