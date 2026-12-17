@@ -14,7 +14,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from rimex.data_prep import _SIMPLIFIED_ONLY_CHARS
+from rimex.data_prep import _SIMPLIFIED_ONLY_CHARS, is_simplified_only_char
 from rimex.decoder import BeamSearchDecoder
 from rimex.model import RimexConfig, RimexLM
 from rimex.shuangpin import pinyin_to_xiaohe
@@ -330,6 +330,12 @@ def build_rare_hanzi_table(
             if len(ch) != 1 or ch in vocab_set or ch in _SIMPLIFIED_ONLY_CHARS:
                 continue
             if not _is_rare_cjk_char(ch):
+                continue
+            # Drop Simplified-preferred glyphs (full ~2,500-glyph set via OpenCC,
+            # not just the curated list) so the rare fallback table stays pure
+            # Traditional. Vocab chars are already excluded above, so legitimate
+            # Traditional variants are never over-killed here.
+            if is_simplified_only_char(ch):
                 continue
 
             py = parts[1].strip().split()[0]

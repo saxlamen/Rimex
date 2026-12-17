@@ -96,6 +96,21 @@ _TAIWAN_HOST_SUFFIXES = (
 )
 
 _S2T = OpenCC("s2t")
+_T2S = OpenCC("t2s")
+
+
+def is_simplified_only_char(ch: str) -> bool:
+    """True when `ch` is a Simplified-preferred glyph.
+
+    A character counts as Simplified-only when Traditional->Simplified leaves
+    it untouched (it is already a fixed point of t2s) yet OpenCC
+    Simplified->Traditional still maps it to a *different* Traditional
+    character. This catches the full Simplified set (~2,500 glyphs) rather
+    than only the curated ``_SIMPLIFIED_ONLY_CHARS`` list, so rare-fallback
+    tables can be purified without over-killing legitimate Traditional
+    variants that already live in the model vocab.
+    """
+    return _T2S.convert(ch) == ch and _S2T.convert(ch) != ch
 
 # Explicit Taiwan pronunciation / oral test cases guaranteed in benchmark_200.jsonl.
 CURATED_TAIWAN_ORAL_CASES: list[tuple[str, str, str]] = [
