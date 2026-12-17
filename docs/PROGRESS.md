@@ -159,6 +159,17 @@ Rimex/
 
 ---
 
+## 七之一、v0.3.1 修正紀錄（2026-12-17）
+
+**中英交錯串流一次打完（#1-1 延伸）**：修復「中文小鶴 ＋ 英文單詞 ＋ 中文小鶴」整串連打時整串被誤判為純英文、原样回吐的問題（例如 `jbtmkeyiysrustdeskldyrdrcczoma` → `今天可以用RustDesk來遠端操作嗎`）。
+
+* **新演算法（`rust/crates/rimex-core/src/session.rs`）**：串流非法時枚舉所有合法切分「有效中文前綴 ＋ 英文區段 ＋ 有效中文後綴」，英文區段採兩層評分：Tier 1 全段精確字典命中（長度優先，`docker` 赢過 `dock`）、Tier 2 貪婪詞組覆蓋（`rustdesk` → `Rust`＋`Desk` 智慧大寫組回），取最高分切分；前綴與後綴各跑一次滾動上下文解碼後組句，Top-1 直出整句，另附前綴候選供 progressive 鎖段。
+* **新增 `is_mixed` 標記**：交錯整句候選走 final commit 路徑（永不鎖段），尾字以 `consumed_keys` 為起點附加，修正奇數鍵長重覆附加 bug（`api ` → `API` 而非 `APIi`）。
+* **CLI 同步（`rust/crates/rimex-cli`）**：`type` 模式共用 `find_interleaved_split`，實測 30 鍵整串 37 ms 出 `今天可以用RustDesk來遠端操作嗎` Top-1。
+* **驗證**：Python **40/40**、Rust **26/26**（含 2 個新交錯串流整合測試）全過；`rimex-win.exe`（800 KB）PE 資安匯入表複驗通過（0 網路 DLL、0 `advapi32`、0 跨進程注入 API）。
+
+---
+
 ## 八、後續待辦與開源路線圖
 
 ### 短期（日常手感打磨）

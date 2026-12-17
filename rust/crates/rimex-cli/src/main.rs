@@ -17,6 +17,7 @@ use rimex_core::schemes::{
     is_valid_quanpin_stream, parse_zhuyin_stream, segment_quanpin, InputScheme,
 };
 use rimex_core::shuangpin::is_valid_xiaohe;
+use rimex_core::session::find_interleaved_split;
 
 // ============================================================================
 // Minimal zero-dependency JSON parser (RFC 8259 subset)
@@ -1272,6 +1273,67 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Decode an interleaved Chinese + English + Chinese stream for the CLI:
+/// splits via [`find_interleaved_split`], decodes prefix and suffix with the
+/// English segment as rolling context, and returns the combined candidates.
+fn decode_mixed_cli(
+    keys: &str,
+    scheme: InputScheme,
+    ctx_text: &str,
+    decoder: &BeamSearchDecoder,
+    memory: &FastMemory,
+    beam_size: usize,
+    typo_tolerance: bool,
+) -> Option<(Vec<Candidate>, usize)> {
+    let (pre_codes, en_text, suf_codes, _consumed) =
+        find_interleaved_split(keys, scheme, &decoder.assets.english)?;
+
+    let pre_cands = if pre_codes.is_empty() {
+        Vec::new()
+    } else {
+        decoder
+            .decode_syllables(
+                &pre_codes, None, ctx_text, beam_size, 5, typo_tolerance, false, Some(memory),
+            )
+            .unwrap_or_default()
+    };
+    let (t1, s1) = pre_cands
+        .first()
+        .map(|c| (c.text.clone(), c.score))
+        .unwrap_or_default();
+
+    let mut locked2 = ctx_text.to_string();
+    locked2.push_str(&t1);
+    locked2.push_str(&en_text);
+    let (t2, s2) = if suf_codes.is_empty() {
+        (String::new(), 0.0f32)
+    } else {
+        decoder
+            .decode_syllables(
+                &suf_codes, None, &locked2, beam_size, 5, typo_tolerance, false, Some(memory),
+            )
+            .ok()
+            .and_then(|c| c.into_iter().next().map(|c| (c.text, c.score)))
+            .unwrap_or_default()
+    };
+
+    let mut text = t1;
+    text.push_str(&en_text);
+    text.push_str(&t2);
+    let mut cands = vec![Candidate {
+        text: text.clone(),
+        score: s1 + s2,
+        token_ids: Vec::new(),
+        is_rare_fallback: false,
+    }];
+    for c in pre_cands.into_iter().take(5) {
+        if c.text != text {
+            cands.push(c);
+        }
+    }
+    Some((cands, (pre_codes.len() + suf_codes.len()).max(1)))
+}
+
 fn decode_scheme_clause(
     keys: &str,
     scheme: InputScheme,
@@ -1296,6 +1358,11 @@ fn decode_scheme_clause(
                 syls.push(c);
             }
             if !valid && !typo_tolerance {
+                if let Some((cands, n_syl)) = decode_mixed_cli(
+                    keys, InputScheme::Xiaohe, ctx_text, decoder, memory, beam_size, typo_tolerance,
+                ) {
+                    return Ok((cands, n_syl, false));
+                }
                 let en = decoder.assets.english.suggest_english(keys, false, 5);
                 if !en.is_empty() {
                     let cands = en
@@ -1325,6 +1392,11 @@ fn decode_scheme_clause(
         InputScheme::Quanpin => {
             let valid = is_valid_quanpin_stream(keys);
             if !valid {
+                if let Some((cands, n_syl)) = decode_mixed_cli(
+                    keys, InputScheme::Quanpin, ctx_text, decoder, memory, beam_size, typo_tolerance,
+                ) {
+                    return Ok((cands, n_syl, false));
+                }
                 let en = decoder.assets.english.suggest_english(keys, false, 5);
                 if !en.is_empty() {
                     let cands = en

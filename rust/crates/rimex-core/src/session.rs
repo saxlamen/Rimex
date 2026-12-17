@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use crate::decoder::RollingContextSession;
-use crate::english::apply_auto_space_en;
+use crate::decoder::{DecodeWithPrefixes, RollingContextSession};
+use crate::english::{apply_auto_space_en, EnglishEngine};
 use crate::memory::FastMemory;
 use crate::schemes::{
     is_valid_quanpin_stream, parse_zhuyin_stream_with_options, segment_quanpin_with_spans,
@@ -40,6 +40,10 @@ pub struct SessionCandidate {
     pub score: f32,
     pub is_rare_fallback: bool,
     pub is_english: bool,
+    /// True for interleaved Chinese+English+Chinese full-stream candidates:
+    /// they commit as a final segment (never progressive-lock) and their
+    /// `consumed_keys` may exceed the even-length boundary (odd trailing).
+    pub is_mixed: bool,
     pub consumed_keys: usize,
     pub consumed_xiaohe: String,
 }
@@ -362,6 +366,7 @@ impl ImeSession {
                     score: c.score,
                     is_rare_fallback: c.is_rare_fallback,
                     is_english: false,
+                    is_mixed: false,
                     consumed_keys: full_consumed,
                     consumed_xiaohe: full_xiaohe.clone(),
                 });
@@ -383,6 +388,7 @@ impl ImeSession {
                         score: -100.0 + (ec.freq as f32) * 0.0001,
                         is_rare_fallback: false,
                         is_english: true,
+                        is_mixed: false,
                         consumed_keys: self.raw_keys.len(),
                         consumed_xiaohe: String::new(),
                     });
@@ -401,6 +407,7 @@ impl ImeSession {
                         score: c.score,
                         is_rare_fallback: c.is_rare_fallback,
                         is_english: false,
+                        is_mixed: false,
                         consumed_keys: p2_consumed,
                         consumed_xiaohe: p2_xiaohe.clone(),
                     });
@@ -420,6 +427,7 @@ impl ImeSession {
                         score: c.score,
                         is_rare_fallback: c.is_rare_fallback,
                         is_english: false,
+                        is_mixed: false,
                         consumed_keys: p1_consumed,
                         consumed_xiaohe: p1_xiaohe.clone(),
                     });
@@ -430,6 +438,116 @@ impl ImeSession {
         }
 
         self.candidates = assembled;
+        self.page = 0;
+        self.highlighted = 0;
+    }
+
+    /// Build candidates for an interleaved Chinese + English + Chinese stream:
+    /// decode the prefix, then the suffix with the prefix + English as rolling
+    /// context, and emit the combined sentence as the top candidate followed by
+    /// prefix-only alternatives for progressive prefix selection.
+    fn assemble_mixed_candidates(
+        &mut self,
+        pre_codes: &[[u8; 2]],
+        en_text: &str,
+        suf_codes: &[[u8; 2]],
+        consumed_keys: usize,
+    ) {
+        let locked_txt = self.locked_text();
+        let typo = self.typo_tolerance && self.scheme != InputScheme::Zhuyin;
+
+        // 1. Decode the Chinese prefix against the current locked context.
+        let pre_decoded: DecodeWithPrefixes = if pre_codes.is_empty() {
+            DecodeWithPrefixes::default()
+        } else {
+            self.rolling
+                .decode_syllables_progressive_with_locked(
+                    &locked_txt,
+                    pre_codes,
+                    None,
+                    self.beam_size,
+                    5,
+                    typo,
+                    true,
+                    pre_codes.len() >= 2,
+                    Some(&self.memory),
+                )
+                .unwrap_or_default()
+        };
+        let (t1, s1) = pre_decoded
+            .full
+            .first()
+            .map(|c| (c.text.clone(), c.score))
+            .unwrap_or_default();
+
+        // 2. Decode the Chinese suffix with prefix + English as rolling context.
+        let mut locked2 = locked_txt.clone();
+        locked2.push_str(&t1);
+        locked2.push_str(en_text);
+        let suf_decoded: DecodeWithPrefixes = if suf_codes.is_empty() {
+            DecodeWithPrefixes::default()
+        } else {
+            self.rolling
+                .decode_syllables_progressive_with_locked(
+                    &locked2,
+                    suf_codes,
+                    None,
+                    self.beam_size,
+                    5,
+                    typo,
+                    true,
+                    suf_codes.len() >= 2,
+                    Some(&self.memory),
+                )
+                .unwrap_or_default()
+        };
+        let (t2, s2) = suf_decoded
+            .full
+            .first()
+            .map(|c| (c.text.clone(), c.score))
+            .unwrap_or_default();
+
+        // 3. Assemble: interleaved full sentence first, then prefix-only options.
+        let pre_xiaohe = Self::codes_to_xiaohe_str(pre_codes);
+        let suf_xiaohe = Self::codes_to_xiaohe_str(suf_codes);
+        let mut full_text = String::new();
+        full_text.push_str(&t1);
+        full_text.push_str(en_text);
+        full_text.push_str(&t2);
+
+        let mut assembled: Vec<SessionCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        assembled.push(SessionCandidate {
+            text: full_text.clone(),
+            score: s1 + s2,
+            is_rare_fallback: false,
+            is_english: false,
+            is_mixed: true,
+            consumed_keys,
+            consumed_xiaohe: format!("{pre_xiaohe}{suf_xiaohe}"),
+        });
+        seen.insert(full_text);
+
+        if !pre_codes.is_empty() {
+            let p_consumed = pre_codes.len() * 2;
+            for c in pre_decoded.full.iter().take(5) {
+                if seen.insert(c.text.clone()) {
+                    assembled.push(SessionCandidate {
+                        text: c.text.clone(),
+                        score: c.score,
+                        is_rare_fallback: c.is_rare_fallback,
+                        is_english: false,
+                        is_mixed: false,
+                        consumed_keys: p_consumed,
+                        consumed_xiaohe: pre_xiaohe.clone(),
+                    });
+                }
+            }
+        }
+
+        let n_cands = assembled.len();
+        self.candidates = assembled;
+        self.single_char_start_idx = n_cands;
         self.page = 0;
         self.highlighted = 0;
     }
@@ -449,6 +567,7 @@ impl ImeSession {
                 score: (ec.freq as f32) - (idx as f32) * 0.01,
                 is_rare_fallback: false,
                 is_english: true,
+                is_mixed: false,
                 consumed_keys: self.raw_keys.len(),
                 consumed_xiaohe: String::new(),
             })
@@ -484,10 +603,24 @@ impl ImeSession {
                     ends.push((i + 1) * 2);
                 }
 
-                // Trick 2: illegal Xiaohe syllable stream immediately switches to English #1!
-                if !all_valid && !self.typo_tolerance && self.locked_segments.is_empty() {
-                    self.set_english_only_candidates();
-                    return;
+                // Trick 2: illegal Xiaohe syllable stream — first try to resolve it as an
+                // interleaved Chinese + English + Chinese stream (e.g. "jbtmkeyiys"
+                // + "rustdesk" + "ldyrdrcczoma"), otherwise fall back to English-only.
+                if !all_valid && !self.typo_tolerance {
+                    if let Some((pre_codes, en_text, suf_codes, consumed_keys)) =
+                        find_interleaved_split(
+                            &self.raw_keys,
+                            InputScheme::Xiaohe,
+                            &self.rolling.decoder.assets.english,
+                        )
+                    {
+                        self.assemble_mixed_candidates(&pre_codes, &en_text, &suf_codes, consumed_keys);
+                        return;
+                    }
+                    if self.locked_segments.is_empty() {
+                        self.set_english_only_candidates();
+                        return;
+                    }
                 }
 
                 if syls.is_empty() {
@@ -503,9 +636,22 @@ impl ImeSession {
             }
             InputScheme::Quanpin => {
                 let valid = is_valid_quanpin_stream(&self.raw_keys);
-                if !valid && self.locked_segments.is_empty() {
-                    self.set_english_only_candidates();
-                    return;
+                if !valid {
+                    // Interleaved Chinese + English + Chinese resolution (Quanpin variant).
+                    if let Some((pre_codes, en_text, suf_codes, consumed_keys)) =
+                        find_interleaved_split(
+                            &self.raw_keys,
+                            InputScheme::Quanpin,
+                            &self.rolling.decoder.assets.english,
+                        )
+                    {
+                        self.assemble_mixed_candidates(&pre_codes, &en_text, &suf_codes, consumed_keys);
+                        return;
+                    }
+                    if self.locked_segments.is_empty() {
+                        self.set_english_only_candidates();
+                        return;
+                    }
                 }
                 let (spans, rem) = segment_quanpin_with_spans(&self.raw_keys);
                 if spans.is_empty() {
@@ -597,7 +743,8 @@ impl ImeSession {
         let (completed_end, pending_tail) = self.completed_byte_end_and_pending();
 
         // Progressive prefix selection: lock segment and re-decode remaining keys!
-        if cand.consumed_keys < completed_end
+        // (Interleaved mixed candidates are final segments, never locked.)
+        if (cand.consumed_keys < completed_end && !cand.is_mixed)
             || (self.scheme == InputScheme::Zhuyin && !pending_tail.is_empty())
         {
             let lock_end = cand.consumed_keys.min(self.raw_keys.len());
@@ -626,8 +773,11 @@ impl ImeSession {
             self.memory.record(&full_xiaohe, &full_text);
         }
 
-        if completed_end < self.raw_keys.len() && self.scheme != InputScheme::Zhuyin {
-            full_text.push_str(&self.raw_keys[completed_end..]);
+        // Append whatever this candidate did not consume (e.g. an odd trailing
+        // key left pending after a full or interleaved coverage).
+        let tail_start = cand.consumed_keys.min(self.raw_keys.len());
+        if tail_start < self.raw_keys.len() && self.scheme != InputScheme::Zhuyin {
+            full_text.push_str(&self.raw_keys[tail_start..]);
         }
         full_text.push_str(trailing);
 
@@ -932,6 +1082,177 @@ impl ImeSession {
 
         false
     }
+}
+
+/// Score an English segment embedded in a mixed Chinese+English stream.
+///
+/// Tier 1: the whole segment is an exact dictionary word (dominant score,
+///          canonical casing taken from the dictionary).
+/// Tier 2: the segment is fully coverable by greedily concatenating
+///          dictionary words (e.g. "rustdesk" -> "Rust" + "Desk"), which
+///          rescues brand names and compound tech terms missing from the
+///          dictionary as a single entry.
+///
+/// Returns `(score, canonical_text)`; a higher score always wins.
+fn score_english_segment(seg: &str, english: &EnglishEngine) -> Option<(f32, String)> {
+    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if let Some((canon, freq)) = english.lookup_exact(seg) {
+        // Length-dominant so a longer exact word ("docker") beats a shorter
+        // high-frequency one ("dock") typed as part of the same stream.
+        return Some((
+            1_000_000.0 + seg.len() as f32 * 10_000.0 + freq as f32,
+            canon.to_string(),
+        ));
+    }
+    let b = seg.as_bytes();
+    let n = b.len();
+    let mut pos = 0usize;
+    let mut total: u32 = 0;
+    let mut canon = String::new();
+    while pos < n {
+        let mut matched = false;
+        let max_end = (pos + 24).min(n);
+        for end in (pos + 1..=max_end).rev() {
+            let piece = std::str::from_utf8(&b[pos..end]).unwrap_or_default();
+            if let Some((c, freq)) = english.lookup_exact(piece) {
+                canon.push_str(c);
+                total += freq as u32;
+                pos = end;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    Some((500_000.0 + total as f32, canon))
+}
+
+/// Try to resolve an illegal mixed Chinese+English stream as:
+/// [valid Chinese prefix] + [English segment] + [valid Chinese suffix].
+///
+/// Enumerates every legal split, scores the English segment with
+/// [`score_english_segment`], and keeps the best-scoring one.
+///
+/// Returns `(prefix_codes, english_text, suffix_codes, consumed_keys)`.
+/// `consumed_keys` covers everything except a pending odd trailing key.
+pub fn find_interleaved_split(
+    keys: &str,
+    scheme: InputScheme,
+    english: &EnglishEngine,
+) -> Option<(Vec<[u8; 2]>, String, Vec<[u8; 2]>, usize)> {
+    match scheme {
+        InputScheme::Xiaohe => find_interleaved_split_xiaohe(keys, english),
+        InputScheme::Quanpin => find_interleaved_split_quanpin(keys, english),
+        InputScheme::Zhuyin => None,
+    }
+}
+
+fn find_interleaved_split_xiaohe(keys: &str, english: &EnglishEngine) -> Option<(Vec<[u8; 2]>, String, Vec<[u8; 2]>, usize)> {
+    let keys = keys.as_bytes();
+    let n = keys.len();
+
+    // suf_ok[j] = keys[j..] is pair-aligned valid Xiaohe (a single odd
+    // trailing key is allowed and stays pending).
+    let mut suf_ok = vec![true; n + 1];
+    for j in (0..n.saturating_sub(1)).rev() {
+        let code = [keys[j].to_ascii_lowercase(), keys[j + 1].to_ascii_lowercase()];
+        suf_ok[j] = is_valid_xiaohe(code) && suf_ok[j + 2];
+    }
+
+    // Longest even prefix made of all-valid Xiaohe pairs.
+    let mut pre_max = 0usize;
+    while pre_max + 2 <= n {
+        let code = [
+            keys[pre_max].to_ascii_lowercase(),
+            keys[pre_max + 1].to_ascii_lowercase(),
+        ];
+        if !is_valid_xiaohe(code) {
+            break;
+        }
+        pre_max += 2;
+    }
+
+    let mut best: Option<(f32, Vec<[u8; 2]>, String, Vec<[u8; 2]>, usize)> = None;
+    for pre in (0..=pre_max).step_by(2) {
+        for en_end in pre + 2..=n {
+            if !suf_ok[en_end] {
+                continue;
+            }
+            let seg = std::str::from_utf8(&keys[pre..en_end]).unwrap_or_default();
+            let Some((score, canon)) = score_english_segment(seg, english) else {
+                continue;
+            };
+            let better = match &best {
+                Some((b_score, _, _, _, _)) => score > *b_score,
+                None => true,
+            };
+            if better {
+                let pre_codes = keys[..pre]
+                    .chunks_exact(2)
+                    .map(|c| [c[0].to_ascii_lowercase(), c[1].to_ascii_lowercase()])
+                    .collect();
+                let suf_end = en_end + ((n - en_end) / 2) * 2;
+                let suf_codes = keys[en_end..suf_end]
+                    .chunks_exact(2)
+                    .map(|c| [c[0].to_ascii_lowercase(), c[1].to_ascii_lowercase()])
+                    .collect();
+                best = Some((score, pre_codes, canon, suf_codes, suf_end));
+            }
+        }
+    }
+    best.map(|(_, pc, en, sc, ck)| (pc, en, sc, ck))
+}
+
+/// Quanpin variant of [`find_interleaved_split_xiaohe`]: the prefix must
+/// segment into complete pinyin syllables and the suffix must be a valid
+/// pinyin stream (no fixed 2-key alignment).
+fn find_interleaved_split_quanpin(keys: &str, english: &EnglishEngine) -> Option<(Vec<[u8; 2]>, String, Vec<[u8; 2]>, usize)> {
+    let n = keys.len();
+    if n < 4 {
+        return None;
+    }
+    let mut pre_valid = vec![false; n + 1];
+    pre_valid[0] = true;
+    for i in 1..=n {
+        let (spans, rem) = segment_quanpin_with_spans(&keys[..i]);
+        pre_valid[i] = !spans.is_empty() && rem.is_empty();
+    }
+    let mut suf_ok = vec![false; n + 1];
+    suf_ok[n] = true;
+    for j in (0..n).rev() {
+        suf_ok[j] = is_valid_quanpin_stream(&keys[j..]);
+    }
+    let mut best: Option<(f32, Vec<[u8; 2]>, String, Vec<[u8; 2]>, usize)> = None;
+    for pre in 0..n {
+        if !pre_valid[pre] {
+            continue;
+        }
+        for en_end in pre + 2..=n {
+            if !suf_ok[en_end] {
+                continue;
+            }
+            let Some((score, canon)) = score_english_segment(&keys[pre..en_end], english) else {
+                continue;
+            };
+            let better = match &best {
+                Some((b_score, _, _, _, _)) => score > *b_score,
+                None => true,
+            };
+            if better {
+                let (pre_spans, _) = segment_quanpin_with_spans(&keys[..pre]);
+                let pre_codes: Vec<[u8; 2]> = pre_spans.iter().map(|&(c, _)| c).collect();
+                let (suf_spans, suf_rem) = segment_quanpin_with_spans(&keys[en_end..]);
+                let suf_codes: Vec<[u8; 2]> = suf_spans.iter().map(|&(c, _)| c).collect();
+                let consumed = en_end + (n - en_end).saturating_sub(suf_rem.len());
+                best = Some((score, pre_codes, canon, suf_codes, consumed));
+            }
+        }
+    }
+    best.map(|(_, pc, en, sc, ck)| (pc, en, sc, ck))
 }
 
 #[cfg(test)]
@@ -1242,4 +1563,49 @@ mod tests {
         // Without fuzzy tones, '主'(3) + '音'(1) -> 主音/主因, NOT 注音
         assert_ne!(ime.get_context().candidates[0].0, "注音");
     }
+
+    #[test]
+    fn test_interleaved_mixed_english_full_stream() {
+        let mut ime = make_session();
+        // "今天可以用" + "rustdesk" + "來遠端操作嗎" typed as one continuous Xiaohe stream.
+        for &b in b"jbtmkeyiysrustdeskldyrdrcczoma" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        let ctx = ime.get_context();
+        assert!(!ctx.candidates.is_empty(), "expected mixed candidates");
+        let top = ctx.candidates[0].0.clone();
+        let lower = top.to_lowercase();
+        assert!(top.contains("今天可以用"), "top={top}");
+        assert!(lower.contains("rustdesk"), "top={top}");
+        assert!(top.contains("來遠端操作嗎"), "top={top}");
+
+        // Commit #1 and verify the full mixed sentence comes out intact.
+        assert!(ime.process_key(b'1' as u32, 0));
+        let committed = ime.take_commit().expect("mixed commit");
+        let flat: String = committed.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(flat.to_lowercase(), "今天可以用rustdesk來遠端操作嗎");
+    }
+
+    #[test]
+    fn test_interleaved_progressive_lock_then_english_tail() {
+        let mut ime = make_session();
+        for &b in b"jbtmkeyiysrustdeskldyrdrcczoma" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        // Progressively lock the Chinese prefix "今天可以用" via its candidate slot.
+        let ctx = ime.get_context();
+        let slot = ctx
+            .candidates
+            .iter()
+            .position(|(t, _)| t == "今天可以用")
+            .expect("prefix-only candidate present");
+        assert!(ime.process_key(b'1' as u32 + slot as u32, 0));
+        // Remaining stream "rustdeskldyrdrcczoma" must still resolve as English + Chinese.
+        let ctx2 = ime.get_context();
+        assert!(!ctx2.candidates.is_empty(), "expected tail candidates");
+        let top2 = ctx2.candidates[0].0.to_lowercase();
+        assert!(top2.contains("rustdesk"), "top2={top2}");
+        assert!(top2.contains("來遠端操作嗎"), "top2={top2}");
+    }
 }
+
