@@ -1,4 +1,10 @@
 //! RimexLM forward engine with pre-allocated KV cache, GQA, RoPE, and AVX2+FMA Q8_0/Q4_0 kernels.
+//!
+//! KV cache layout (shared-context design): the rolling context is stored
+//! once in a batch-independent `ctx` region that beam rows read directly;
+//! only the few newly decoded beam tokens live in per-slot `beam` regions.
+//! Beam pruning permutes a logical→physical slot map instead of copying
+//! K/V, so a beam refresh never copies or replicates the context.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,135 +22,181 @@ pub struct KvCache {
     pub n_kv_heads: usize,
     pub max_seq_len: usize,
     pub head_dim: usize,
-    pub seq_len: usize,
+    /// Capacity of the per-beam suffix region (positions after the context).
+    pub suffix_cap: usize,
+    /// Number of tokens stored in the shared context region.
+    pub ctx_len: usize,
+    /// Number of beam tokens written per physical slot.
+    pub suffix_len: usize,
     pub batch_size: usize,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    gather_tmp: Vec<f32>,
+    /// Shared, batch-independent context K/V: [layer][kv_h][pos][head_dim].
+    ctx_k: Vec<f32>,
+    ctx_v: Vec<f32>,
+    /// Per-slot beam suffix K/V: [layer][slot][kv_h][pos][head_dim].
+    beam_k: Vec<f32>,
+    beam_v: Vec<f32>,
+    /// Logical batch row -> physical beam slot.
+    slots: Vec<usize>,
 }
 
 impl KvCache {
     pub fn new(cfg: &ModelConfig, max_batch: usize) -> Self {
-        let layer_elems = max_batch * cfg.n_kv_heads * cfg.max_seq_len * cfg.head_dim;
-        let total = cfg.n_layers * layer_elems;
+        Self::new_with_suffix(cfg, max_batch, cfg.max_seq_len)
+    }
+
+    pub fn new_with_suffix(cfg: &ModelConfig, max_batch: usize, suffix_cap: usize) -> Self {
+        let ctx_elems = cfg.n_kv_heads * cfg.max_seq_len * cfg.head_dim;
+        let beam_elems = max_batch * cfg.n_kv_heads * suffix_cap * cfg.head_dim;
         Self {
             n_layers: cfg.n_layers,
             max_batch,
             n_kv_heads: cfg.n_kv_heads,
             max_seq_len: cfg.max_seq_len,
             head_dim: cfg.head_dim,
-            seq_len: 0,
+            suffix_cap,
+            ctx_len: 0,
+            suffix_len: 0,
             batch_size: 1,
-            k: vec![0.0; total],
-            v: vec![0.0; total],
-            gather_tmp: vec![0.0; layer_elems],
+            ctx_k: vec![0.0; cfg.n_layers * ctx_elems],
+            ctx_v: vec![0.0; cfg.n_layers * ctx_elems],
+            beam_k: vec![0.0; cfg.n_layers * beam_elems],
+            beam_v: vec![0.0; cfg.n_layers * beam_elems],
+            slots: (0..max_batch).collect(),
         }
     }
 
     pub fn clear(&mut self) {
-        self.seq_len = 0;
+        self.ctx_len = 0;
+        self.suffix_len = 0;
         self.batch_size = 1;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            *s = i;
+        }
     }
 
     #[inline]
-    fn slot_offset(&self, layer: usize, b: usize, kv_h: usize, pos: usize) -> usize {
-        (((layer * self.max_batch + b) * self.n_kv_heads + kv_h) * self.max_seq_len + pos)
+    fn ctx_offset(&self, layer: usize, kv_h: usize, pos: usize) -> usize {
+        ((layer * self.n_kv_heads + kv_h) * self.max_seq_len + pos) * self.head_dim
+    }
+
+    #[inline]
+    fn beam_offset(&self, layer: usize, slot: usize, kv_h: usize, pos: usize) -> usize {
+        (((layer * self.max_batch + slot) * self.n_kv_heads + kv_h) * self.suffix_cap + pos)
             * self.head_dim
     }
 
-    /// Replicate beam 0's KV state across `0..new_batch` (used after context prefill).
-    pub fn replicate_beam0(&mut self, new_batch: usize) {
-        assert!(new_batch <= self.max_batch);
-        if new_batch <= 1 || self.seq_len == 0 {
-            self.batch_size = new_batch;
+    /// K vector for logical batch row `b` at absolute position `s`
+    /// (context positions come from the shared region).
+    #[inline]
+    fn k_at(&self, layer: usize, b: usize, kv_h: usize, s: usize, beam_mode: bool) -> &[f32] {
+        if !beam_mode || s < self.ctx_len {
+            let off = self.ctx_offset(layer, kv_h, s);
+            &self.ctx_k[off..off + self.head_dim]
+        } else {
+            let off = self.beam_offset(layer, self.slots[b], kv_h, s - self.ctx_len);
+            &self.beam_k[off..off + self.head_dim]
+        }
+    }
+
+    #[inline]
+    fn v_at(&self, layer: usize, b: usize, kv_h: usize, s: usize, beam_mode: bool) -> &[f32] {
+        if !beam_mode || s < self.ctx_len {
+            let off = self.ctx_offset(layer, kv_h, s);
+            &self.ctx_v[off..off + self.head_dim]
+        } else {
+            let off = self.beam_offset(layer, self.slots[b], kv_h, s - self.ctx_len);
+            &self.beam_v[off..off + self.head_dim]
+        }
+    }
+
+    /// Copy only the shared context region from `other` (used to seed a beam
+    /// cache from a session / prefill cache). Resets the suffix and slots.
+    pub fn clone_ctx_from(&mut self, other: &KvCache) {
+        self.ctx_len = other.ctx_len;
+        self.suffix_len = 0;
+        self.batch_size = 1;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            *s = i;
+        }
+        if other.ctx_len == 0 {
             return;
         }
-        let copy_len = self.seq_len * self.head_dim;
+        let copy_len = other.ctx_len * self.head_dim;
         for layer in 0..self.n_layers {
             for kv_h in 0..self.n_kv_heads {
-                let src_off = self.slot_offset(layer, 0, kv_h, 0);
-                for b in 1..new_batch {
-                    let dst_off = self.slot_offset(layer, b, kv_h, 0);
-                    self.k.copy_within(src_off..src_off + copy_len, dst_off);
-                    self.v.copy_within(src_off..src_off + copy_len, dst_off);
-                }
+                let dst_off = self.ctx_offset(layer, kv_h, 0);
+                let src_off = other.ctx_offset(layer, kv_h, 0);
+                self.ctx_k[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&other.ctx_k[src_off..src_off + copy_len]);
+                self.ctx_v[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&other.ctx_v[src_off..src_off + copy_len]);
             }
         }
-        self.batch_size = new_batch;
     }
 
-    /// Gather surviving beam indices `[0..new_batch]` in-place without heap allocation.
+    /// Copy one physical slot's suffix history (context is shared, so
+    /// only the `suffix_len` beam positions move).
+    fn copy_beam_slot(&mut self, src: usize, dst: usize) {
+        if src == dst || self.suffix_len == 0 {
+            return;
+        }
+        let copy_len = self.suffix_len * self.head_dim;
+        for layer in 0..self.n_layers {
+            for kv_h in 0..self.n_kv_heads {
+                let src_off = self.beam_offset(layer, src, kv_h, 0);
+                let dst_off = self.beam_offset(layer, dst, kv_h, 0);
+                self.beam_k.copy_within(src_off..src_off + copy_len, dst_off);
+                self.beam_v.copy_within(src_off..src_off + copy_len, dst_off);
+            }
+        }
+    }
+
+    /// Copy of the slot map for the first `n` logical rows.
+    pub fn slots_prefix(&self, n: usize) -> Vec<usize> {
+        self.slots[..n].to_vec()
+    }
+
+    /// Restore a previously snapshotted beam state: slot map and suffix
+    /// depth. Used to truncate an incremental beam to an earlier step
+    /// before re-expanding (the caller re-forwards the snapshotted tokens
+    /// to regenerate logits).
+    pub fn restore_beam_state(&mut self, slots: &[usize], suffix_len: usize) {
+        self.slots[..slots.len()].copy_from_slice(slots);
+        self.suffix_len = suffix_len;
+        self.batch_size = slots.len();
+    }
+
+    /// Prune the beam to surviving logical rows `beam_indices`. The slot
+    /// map is permuted; when several children survive from the same parent,
+    /// the parent's suffix history is copied into a fresh slot for each
+    /// extra child (context stays shared, so only `suffix_len` positions
+    /// move). Every surviving row ends with a unique physical slot.
     pub fn gather_beams(&mut self, beam_indices: &[usize]) {
-        let new_batch = beam_indices.len();
-        assert!(new_batch <= self.max_batch);
-        if self.seq_len == 0 {
-            self.batch_size = new_batch;
-            return;
+        // Pass 1: reserve the physical slot of every distinct surviving
+        // parent first, so duplicate children never clobber a parent that
+        // is still needed later in this same gather.
+        let desired: Vec<usize> = beam_indices.iter().map(|&old_b| self.slots[old_b]).collect();
+        let mut is_parent = vec![false; self.max_batch];
+        for &s in &desired {
+            is_parent[s] = true;
         }
-        let copy_len = self.seq_len * self.head_dim;
-        let head_stride = self.max_seq_len * self.head_dim;
-        let batch_stride = self.n_kv_heads * head_stride;
-
-        for layer in 0..self.n_layers {
-            let layer_base = layer * self.max_batch * batch_stride;
-            // Gather K
-            for (dst_b, &src_b) in beam_indices.iter().enumerate() {
-                for kv_h in 0..self.n_kv_heads {
-                    let src_off = layer_base + src_b * batch_stride + kv_h * head_stride;
-                    let tmp_off = dst_b * batch_stride + kv_h * head_stride;
-                    self.gather_tmp[tmp_off..tmp_off + copy_len]
-                        .copy_from_slice(&self.k[src_off..src_off + copy_len]);
-                }
-            }
-            for b in 0..new_batch {
-                for kv_h in 0..self.n_kv_heads {
-                    let dst_off = layer_base + b * batch_stride + kv_h * head_stride;
-                    let tmp_off = b * batch_stride + kv_h * head_stride;
-                    self.k[dst_off..dst_off + copy_len]
-                        .copy_from_slice(&self.gather_tmp[tmp_off..tmp_off + copy_len]);
-                }
-            }
-
-            // Gather V
-            for (dst_b, &src_b) in beam_indices.iter().enumerate() {
-                for kv_h in 0..self.n_kv_heads {
-                    let src_off = layer_base + src_b * batch_stride + kv_h * head_stride;
-                    let tmp_off = dst_b * batch_stride + kv_h * head_stride;
-                    self.gather_tmp[tmp_off..tmp_off + copy_len]
-                        .copy_from_slice(&self.v[src_off..src_off + copy_len]);
-                }
-            }
-            for b in 0..new_batch {
-                for kv_h in 0..self.n_kv_heads {
-                    let dst_off = layer_base + b * batch_stride + kv_h * head_stride;
-                    let tmp_off = b * batch_stride + kv_h * head_stride;
-                    self.v[dst_off..dst_off + copy_len]
-                        .copy_from_slice(&self.gather_tmp[tmp_off..tmp_off + copy_len]);
-                }
+        let mut spare: Vec<usize> = (0..self.max_batch).filter(|&s| !is_parent[s]).collect();
+        // Pass 2: first occurrence keeps its parent slot; extra children
+        // copy the parent's suffix history into a spare slot.
+        let mut seen = vec![false; self.max_batch];
+        let mut new_slots = Vec::with_capacity(desired.len());
+        for &s in &desired {
+            if !seen[s] {
+                seen[s] = true;
+                new_slots.push(s);
+            } else {
+                let dst = spare.pop().expect("no free beam slot");
+                self.copy_beam_slot(s, dst);
+                new_slots.push(dst);
             }
         }
-        self.batch_size = new_batch;
-    }
-
-    pub fn clone_from_other(&mut self, other: &KvCache) {
-        self.seq_len = other.seq_len;
-        self.batch_size = other.batch_size;
-        if other.seq_len == 0 {
-            return;
-        }
-        let copy_len = other.seq_len * self.head_dim;
-        for layer in 0..self.n_layers {
-            for b in 0..other.batch_size {
-                for kv_h in 0..self.n_kv_heads {
-                    let dst_off = self.slot_offset(layer, b, kv_h, 0);
-                    let src_off = other.slot_offset(layer, b, kv_h, 0);
-                    self.k[dst_off..dst_off + copy_len]
-                        .copy_from_slice(&other.k[src_off..src_off + copy_len]);
-                    self.v[dst_off..dst_off + copy_len]
-                        .copy_from_slice(&other.v[src_off..src_off + copy_len]);
-                }
-            }
-        }
+        self.slots[..new_slots.len()].copy_from_slice(&new_slots);
+        self.batch_size = new_slots.len();
     }
 }
 
@@ -379,8 +431,11 @@ impl RimexEngine {
 
     #[inline]
     fn matmul(&self, mat: &QuantMatrix, x: &[f32], out: &mut [f32], batch: usize) {
+        // Parallelize only when the work amortizes the pool's condvar
+        // wake-up cost: single-token forwards (commit, BOS-only prefill)
+        // stay single-threaded; beams and multi-token prefills parallelize.
         if let Some(pool) = &self.pool {
-            if mat.rows >= 512 {
+            if mat.rows >= 512 && batch >= 2 {
                 pool.parallel_matmul(mat, x, out, batch);
                 return;
             }
@@ -388,9 +443,9 @@ impl RimexEngine {
         matmul_rows_range(mat, x, out, batch, 0, mat.rows);
     }
 
-    /// Forward pass for a single batch of tokens (used for prefill with `batch=1, seq_len=T`
-    /// OR beam step with `batch=B, seq_len=1`), updating `kv` in-place and writing last-token
-    /// logits `[batch, vocab_size]` into `ws.logits`.
+    /// Append `tokens` to the shared context region of `kv` (`batch` must be 1,
+    /// used for prefill and rolling commits), writing last-token logits
+    /// `[batch, vocab_size]` into `ws.logits`.
     pub fn forward_step(
         &self,
         tokens: &[usize],
@@ -399,13 +454,55 @@ impl RimexEngine {
         kv: &mut KvCache,
         ws: &mut Workspace,
     ) -> Result<(), String> {
+        if batch != 1 {
+            return Err("forward_step (context append) requires batch == 1".to_string());
+        }
+        self.forward_impl(tokens, batch, seq_len, kv, ws, false)
+    }
+
+    /// One beam-expansion step: each batch row appends one token to its own
+    /// beam-suffix slot, attending over the shared context plus its own
+    /// suffix history. `kv` must already hold the context via
+    /// [`KvCache::clone_ctx_from`].
+    pub fn forward_beam_step(
+        &self,
+        tokens: &[usize],
+        batch: usize,
+        seq_len: usize,
+        kv: &mut KvCache,
+        ws: &mut Workspace,
+    ) -> Result<(), String> {
+        self.forward_impl(tokens, batch, seq_len, kv, ws, true)
+    }
+
+
+    fn forward_impl(
+        &self,
+        tokens: &[usize],
+        batch: usize,
+        seq_len: usize,
+        kv: &mut KvCache,
+        ws: &mut Workspace,
+        beam_mode: bool,
+    ) -> Result<(), String> {
         let cfg = &self.weights.cfg;
-        let start_pos = kv.seq_len;
+        let start_pos = if beam_mode {
+            kv.ctx_len + kv.suffix_len
+        } else {
+            kv.ctx_len
+        };
         if start_pos + seq_len > cfg.max_seq_len {
             return Err(format!(
                 "Sequence length {} exceeds max_seq_len {}",
                 start_pos + seq_len,
                 cfg.max_seq_len
+            ));
+        }
+        if beam_mode && kv.suffix_len + seq_len > kv.suffix_cap {
+            return Err(format!(
+                "Beam suffix length {} exceeds suffix_cap {}",
+                kv.suffix_len + seq_len,
+                kv.suffix_cap
             ));
         }
         if tokens.len() != batch * seq_len {
@@ -467,12 +564,27 @@ impl RimexEngine {
                             cos_slice,
                             sin_slice,
                         );
-                        let cache_off = kv.slot_offset(layer_idx, b, kv_h, pos);
-                        kv.k[cache_off..cache_off + cfg.head_dim]
-                            .copy_from_slice(&ws.k[k_off..k_off + cfg.head_dim]);
+                        let (dst_k, dst_v) = if beam_mode {
+                            let off = kv.beam_offset(
+                                layer_idx,
+                                kv.slots[b],
+                                kv_h,
+                                kv.suffix_len + t,
+                            );
+                            (
+                                &mut kv.beam_k[off..off + cfg.head_dim],
+                                &mut kv.beam_v[off..off + cfg.head_dim],
+                            )
+                        } else {
+                            let off = kv.ctx_offset(layer_idx, kv_h, pos);
+                            (
+                                &mut kv.ctx_k[off..off + cfg.head_dim],
+                                &mut kv.ctx_v[off..off + cfg.head_dim],
+                            )
+                        };
+                        dst_k.copy_from_slice(&ws.k[k_off..k_off + cfg.head_dim]);
                         let v_off = row * kv_dim + kv_h * cfg.head_dim;
-                        kv.v[cache_off..cache_off + cfg.head_dim]
-                            .copy_from_slice(&ws.v[v_off..v_off + cfg.head_dim]);
+                        dst_v.copy_from_slice(&ws.v[v_off..v_off + cfg.head_dim]);
                     }
                 }
             }
@@ -489,8 +601,8 @@ impl RimexEngine {
 
                         let mut max_score = f32::NEG_INFINITY;
                         for s in 0..attend_len {
-                            let c_off = kv.slot_offset(layer_idx, b, kv_h, s);
-                            let sc = dot_f32(q_vec, &kv.k[c_off..c_off + cfg.head_dim]) * inv_sqrt_d;
+                            let sc = dot_f32(q_vec, kv.k_at(layer_idx, b, kv_h, s, beam_mode))
+                                * inv_sqrt_d;
                             ws.attn_scores[s] = sc;
                             if sc > max_score {
                                 max_score = sc;
@@ -512,10 +624,9 @@ impl RimexEngine {
                         let out_vec = &mut ws.attn_out[out_off..out_off + cfg.head_dim];
                         out_vec.fill(0.0);
                         for s in 0..attend_len {
-                            let c_off = kv.slot_offset(layer_idx, b, kv_h, s);
                             axpy_f32(
                                 ws.attn_scores[s],
-                                &kv.v[c_off..c_off + cfg.head_dim],
+                                kv.v_at(layer_idx, b, kv_h, s, beam_mode),
                                 out_vec,
                             );
                         }
@@ -570,7 +681,11 @@ impl RimexEngine {
             }
         }
 
-        kv.seq_len = start_pos + seq_len;
+        if beam_mode {
+            kv.suffix_len += seq_len;
+        } else {
+            kv.ctx_len = start_pos + seq_len;
+        }
         kv.batch_size = batch;
 
         // 3. Final norm + tied lm_head ONLY on the last token of each batch item

@@ -1,6 +1,6 @@
 [project]
 name = "rimex"
-version = "0.3.3"
+version = "0.3.4"
 description = "Xiaohe Shuangpin IME powered by pure Traditional Chinese Causal LM and Constrained Beam Search"
 requires-python = ">=3.12,<3.13"
 dependencies = [

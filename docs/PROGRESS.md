@@ -215,6 +215,20 @@ Rimex/
 
 ---
 
+## 七之五、v0.3.4：增量 beam 解碼與共享 context KV（2026-12-21）
+
+**問題**：互動式打字時每按一個鍵都從頭重解全部已打音節（O(n) forwards），且每次 refresh 都重新配置並歸零 44 MB（8M）／176 MB（26M）KV、把 context 複製到每個 beam、每步 `gather_beams` 複製整段 KV。實測按鍵 refresh 高達 **32 ms／鍵（8M）／108 ms／鍵（26M）**。
+
+**重構**：① **共享 context KV**——context 只存一份、beam 直接讀取，只有新打的字進 per-slot suffix，消除 clone／replicate context；② **slot 間接化**——`gather_beams` 只 permute slot 對照表，同一 parent 的多個 child 只複製 suffix；③ **持久 scratch**——`RollingContextSession` 持有可重用的 `beam_kv`／`tmp_kv`；④ **增量 beam 狀態**——每鍵只前進一個音節（O(1) forward），半個音節的鍵零 forward，Backspace 用 step snapshot 截斷重擴，locked 前綴 forward 以 `(ctx_version, locked_text)` 快取。另將 ThreadPool 平行化門檻收緊為 `rows >= 512 && batch >= 2`（單 token forward 降單執行緒）。
+
+**效果（bit-exact，eval 準確率與黃金向量不變）**：按鍵 refresh **32 → 2.2 ms／鍵（8M，14.5×）／108 → 5.2 ms／鍵（26M，20×）**，整句 628 → 43 ms（8M）／2,128 → 101 ms（26M）。新增 `incremental_decode_matches_from_scratch` 回歸測試與 `examples/keystroke_bench.rs`。
+
+**評估後未採用**：候選受限 lm_head（Top-1 63.0% → 31.5%，受限 softmax 抹掉場外質量）、預反量化 lm_head（eval 變慢）、8M→26M 模型串聯 cascade（互動粒度下升級太頻繁，Top-1 無提升且更慢），均以 A/B 實測否決。
+
+**驗證**：Rust **31/31**（core）+ **4/4**（win）、Python **44/44**、黃金向量 **PASS**；`rimex-win.exe`（x86_64-pc-windows-gnu）與 `rimex-cli` 重建通過。
+
+---
+
 ## 八、後續待辦與開源路線圖
 
 ### 短期（日常手感打磨）
