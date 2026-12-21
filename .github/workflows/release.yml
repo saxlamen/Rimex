@@ -46,6 +46,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path portable-pkg | Out-Null
           Copy-Item rust\target\release\rimex-win.exe portable-pkg\rimex-win.exe
           Copy-Item exports\assets.rmx portable-pkg\assets.rmx
+          Copy-Item exports\boshiamy.tsv portable-pkg\boshiamy.tsv
           Copy-Item exports\rimex_8m_q8.rmx portable-pkg\rimex_8m_q8.rmx
           Copy-Item exports\rimex_26m_q4.rmx portable-pkg\rimex_26m_q4.rmx
           Copy-Item LICENSE portable-pkg\LICENSE
@@ -55,6 +56,7 @@ jobs:
           # Rimex Portable Configuration (Zero-Admin / No Registry)
           model=rimex_8m_q8.rmx
           assets=assets.rmx
+          boshiamy_table=boshiamy.tsv
           scheme=xiaohe
           threads=4
           beam_size=14
@@ -94,20 +96,22 @@ jobs:
           body: |
             ## Rimex ${{ github.ref_name }}
 
-            **專為繁體中文（台灣口語）打造的超輕量離線 AI 語境選字輸入法（支援 注音 / 全拼 / 小鶴雙拼 ＋ 中英混打）**  
-            *A lightweight, 100% offline, zero-dependency pure-Rust Traditional Chinese (`zh-TW`) AI IME supporting Zhuyin (注音), Quanpin (全拼), and Xiaohe Shuangpin (小鶴雙拼).*
+            **專為繁體中文（台灣口語）打造的超輕量離線 AI 語境選字輸入法（支援 小鶴雙拼 / 嘸蝦米 / 注音 / 全拼 ＋ 中英混打）**  
+            *A lightweight, 100% offline, zero-dependency pure-Rust Traditional Chinese (`zh-TW`) AI IME supporting Xiaohe Shuangpin (小鶴雙拼), Boshiamy (嘸蝦米), Zhuyin (注音), and Quanpin (全拼).*
 
             ### 主要特色 / Highlights
             * **獨家「懶人注音（聲調容錯＋免聲調連打）」**：開啟 `zhuyin_tone_fuzzy=1` 後，即使在 15% 聲調按錯的壓力測試下，AI 語境模型仍能把整句 Top-1 從 **33.5% 直接救回 74.5%（+41%）**，日常台灣口語更從 **40% 救回 95%**！正常帶聲調注音字準確率高達 **98.10%**、純 CPU 低至 **2.88 ms/音節**。
             * **Chrome / VS Code / Electron 精準游標跟隨 ＋ 讀游標前文 ＋ 密碼框自動放行**：獨立背景執行緒非同步呼叫唯讀 Windows UI Automation（絕不卡鍵盤 Hook、零 DLL 注入），在瀏覽器與編輯器精準跟隨游標並讀取前 128 字上下文，遇密碼框立即放行。
             * **內建 1,139 條台灣在地專有名詞**：台灣縣市鄉鎮、捷運／高鐵站、小吃通路與科技名詞（`台積電`、`聯發科`、`鹹酥雞`、`好市多`、`鼎泰豐`、`忠孝復興`、`雲端發票`、`悠遊卡`…）零記憶直接首選命中。
+            * **v0.3.3 新增嘸蝦米方案**：以 jdh8 GPLv3+ 碼表提煉 golden core（碼→字 1:1、詞表覆蓋 98.63%），變長碼 DP 切分、完整碼跳過 beam 直出；整段話中間字有誤時可翻頁選含修正字的前綴候選逐段鎖定。
             * **v0.3.2 純正體語料重訓 ＋ 實體命中強化**：語料徹底清洗殘留简中（context-aware、保留 皇后／里程／游泳／北斗 等合法正體），重訓 26M 老師與 8M 學生模型（val_loss 雙降）；冷僻字保底表 2,374 个简字全数净化；beam 升至 14，讓「悠遊卡」等首字低频实体零记忆首选命中。
-            * **三合一方案 ＋ 無感中英混打 ＋ 極致輕量**：托盤右鍵一鍵切換 **注音 / 全拼 / 小鶴雙拼** 與 **`8M Q8` / `26M Q4`** 雙模型；非法音節 `Space` 直出英文、8,000 英文詞表智慧大小寫、Pangu 中英自動補空白；單檔 `rimex-win.exe` 僅約 **766 KB**，零第三方套件、零網路 DLL、零機碼寫入。
+            * **四合一方案 ＋ 無感中英混打 ＋ 極致輕量**：托盤右鍵一鍵切換 **小鶴雙拼 / 嘸蝦米 / 注音 / 全拼**（預設小鶴雙拼）與 **`8M Q8` / `26M Q4`** 雙模型；非法音節 `Space` 直出英文、8,000 英文詞表智慧大小寫、Pangu 中英自動補空白；單檔 `rimex-win.exe` 僅約 **880 KB**，零第三方套件、零網路 DLL、零機碼寫入。
+            * **選單重整與修復**：托盤選單排序（小鶴 → 嘸蝦米 → 注音 → 全拼、Ctrl+Space 優先）、容錯選項作用範圍標籤與灰階、模型人工標籤；修復托盤「結束」失效（漏 import 造成 catch-all 吞掉後續選項）。
 
             ### 快速開始 / Quick Start (Windows x64)
             1. 下載下方 `rimex-${{ github.ref_name }}-win-x64-portable.zip` 並解壓縮至任意資料夾。
             2. 首次執行若出現 Windows SmartScreen 提示，請對 `.zip` 或 `rimex-win.exe` 按右鍵 → **內容** → 勾選 **解除封鎖**（或於 PowerShell 執行 `Unblock-File .\rimex-win.exe`）。
-            3. 雙擊 `rimex-win.exe` 即可開始使用（啟動預設停在英文模式、托盤亮灰 `E`，按 **`Ctrl + Space`** 切換中文藍 `R`；托盤右鍵可切換 **注音 / 全拼 / 小鶴雙拼** 與模型）。
+            3. 雙擊 `rimex-win.exe` 即可開始使用（啟動預設停在英文模式、托盤亮灰 `E`，按 **`Ctrl + Space`** 切換中文藍 `R`；托盤右鍵可切換 **小鶴雙拼 / 嘸蝦米 / 注音 / 全拼** 與模型；預設方案為小鶴雙拼）。
             4. **開機自動啟動**：按 `Win + R` 輸入 `shell:startup`，將 `rimex-win.exe` 右鍵拖入建立捷徑即可（免管理員權限、不寫機碼）。
 
             > 完整基準測試、架構說明與隱私政策請見 [README](https://github.com/saxlamen/rimex#readme)。

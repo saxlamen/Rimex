@@ -278,15 +278,14 @@ impl CandidateWindow {
                 InputScheme::Xiaohe => "中|雙",
                 InputScheme::Zhuyin => "中|注",
                 InputScheme::Quanpin => "中|全",
+                InputScheme::Boshiamy => "中|蝦",
             }
         };
         let mut out = format!("[{mode}] {}", state.raw_keys);
-        if !state.preedit.is_empty() && state.preedit != state.raw_keys {
-            out.push_str(&format!("  ({})", state.preedit));
-        }
         if state.total_candidates > state.page_size && state.page_size > 0 {
             let total_pages = (state.total_candidates + state.page_size - 1) / state.page_size;
             out.push_str(&format!("  {}/{}", state.page + 1, total_pages));
+            out.push_str("  1-5 送出 · Tab 單字 · ↑↓ 翻頁");
         }
         if state.selecting_candidates {
             out.push_str("  [選字]");

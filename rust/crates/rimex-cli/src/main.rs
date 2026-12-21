@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use rimex_core::boshiamy::segment_boshiamy_best;
 use rimex_core::decoder::{BeamSearchDecoder, Candidate, RollingContextSession};
 use rimex_core::english::{apply_auto_space_en, apply_pangu_internal};
 use rimex_core::format::{RmxAssets, RmxModelWeights};
@@ -562,6 +563,10 @@ fn decode_bench_item(
             }
             decoder.decode_syllables(&codes, None, &item.context, beam_size, 5, false, false, None)
         }
+        InputScheme::Boshiamy => Err(
+            "Benchmark items carry no Boshiamy field; use --scheme xiaohe|zhuyin|quanpin for eval"
+                .to_string(),
+        ),
     }
 }
 
@@ -960,12 +965,17 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     let mut tone_penalty = -3.5f32;
     let mut scheme = InputScheme::Xiaohe;
     let mut auto_space_en = true;
+    let mut boshiamy_table = PathBuf::from("exports/boshiamy.tsv");
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--model" if i + 1 < args.len() => {
                 model_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--boshiamy-table" if i + 1 < args.len() => {
+                boshiamy_table = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--assets" if i + 1 < args.len() => {
@@ -1031,6 +1041,19 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     ] {
         decoder.set_preference(ch, b);
     }
+    if let Ok(idx) = rimex_core::boshiamy::BoshiamyIndex::load_file(&boshiamy_table, &assets) {
+        eprintln!(
+            "Loaded Boshiamy golden core: {} codes from {}",
+            idx.code_count(),
+            boshiamy_table.display()
+        );
+        decoder.set_boshiamy_index(Arc::new(idx));
+    } else {
+        eprintln!(
+            "Warning: Boshiamy table not loaded from {} (Boshiamy mode will be inert)",
+            boshiamy_table.display()
+        );
+    }
     let mut session = RollingContextSession::new(decoder, 128)?;
     let mut memory = FastMemory::new(Some(memory_path), incognito);
 
@@ -1044,7 +1067,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
         incognito,
         read_proc_rss_mb().unwrap_or(0.0)
     );
-    println!("Commands: <keys> | 1-5/Enter to commit | next/prev | :scheme xiaohe|zhuyin|quanpin | :add <keys> <phrase> | :del <phrase> | :mem | :incognito on|off | :rare <code> | :ctx | :clear | :quit");
+    println!("Commands: <keys> | 1-5/Enter to commit | next/prev | :scheme xiaohe|boshiamy|zhuyin|quanpin | :add <keys> <phrase> | :del <phrase> | :mem | :incognito on|off | :rare <code> | :ctx | :clear | :quit");
 
     let mut pending_cands: Vec<Candidate> = Vec::new();
     let mut pending_keys = String::new();
@@ -1115,7 +1138,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 page = 0;
                 println!("Switched scheme to: {}", scheme.as_str());
             } else {
-                println!("Unknown scheme '{rest}' (use xiaohe, zhuyin, or quanpin)");
+                println!("Unknown scheme '{rest}' (use xiaohe, zhuyin, quanpin, or boshiamy)");
             }
             continue;
         }
@@ -1142,7 +1165,7 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
                 memory.record(k, p);
                 println!("Added FastMemory: {k} -> {p}");
             } else {
-                println!("Usage: :add <xiaohe_keys> <phrase>");
+                println!("Usage: :add <keys> <phrase>  (keys in the current scheme)");
             }
             continue;
         }
@@ -1448,6 +1471,24 @@ fn decode_scheme_clause(
                 Some(memory),
             )?;
             Ok((cands, codes.len(), false))
+        }
+        InputScheme::Boshiamy => {
+            let cands = decoder.decode_boshiamy(
+                keys,
+                ctx_text,
+                beam_size,
+                top_k,
+                typo_tolerance,
+                include_rare_on_single,
+                Some(memory),
+            )?;
+            let n_codes = decoder
+                .boshiamy
+                .as_ref()
+                .map(|idx| segment_boshiamy_best(keys, idx).0.len())
+                .unwrap_or(1)
+                .max(1);
+            Ok((cands, n_codes, false))
         }
     }
 }

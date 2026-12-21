@@ -42,6 +42,7 @@ impl ToggleKey {
 pub struct RimexConfig {
     pub model: String,
     pub assets: String,
+    pub boshiamy_table: String,
     pub scheme: InputScheme,
     pub auto_space_en: bool,
     pub zhuyin_tone_fuzzy: bool,
@@ -60,6 +61,7 @@ impl Default for RimexConfig {
         Self {
             model: "rimex_8m_q8.rmx".to_string(),
             assets: "assets.rmx".to_string(),
+            boshiamy_table: "boshiamy.tsv".to_string(),
             scheme: InputScheme::Xiaohe,
             auto_space_en: true,
             zhuyin_tone_fuzzy: true,
@@ -99,6 +101,7 @@ impl RimexConfig {
             match key.as_str() {
                 "model" if !val.is_empty() => cfg.model = val.to_string(),
                 "assets" if !val.is_empty() => cfg.assets = val.to_string(),
+                "boshiamy_table" if !val.is_empty() => cfg.boshiamy_table = val.to_string(),
                 "scheme" => {
                     if let Some(s) = InputScheme::from_str_lossy(val) {
                         cfg.scheme = s;
@@ -171,6 +174,7 @@ impl RimexConfig {
             "# Rimex Portable Configuration (Zero-Admin / No Registry)\n\
              model={}\n\
              assets={}\n\
+             boshiamy_table={}\n\
              scheme={}\n\
              auto_space_en={}\n\
              zhuyin_tone_fuzzy={}\n\
@@ -184,6 +188,7 @@ impl RimexConfig {
              theme={}\n",
             self.model,
             self.assets,
+            self.boshiamy_table,
             self.scheme.as_str(),
             if self.auto_space_en { 1 } else { 0 },
             if self.zhuyin_tone_fuzzy { 1 } else { 0 },

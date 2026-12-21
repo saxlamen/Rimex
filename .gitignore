@@ -30,6 +30,7 @@ exports/*
 !exports/rimex_26m_q4.rmx
 !exports/golden_vectors.json
 !exports/quant_eval_results.json
+!exports/boshiamy.tsv
 *.exe
 *.dll
 *.so

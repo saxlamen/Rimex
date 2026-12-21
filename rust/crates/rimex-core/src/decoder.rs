@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::boshiamy::{segment_boshiamy, BoshiamyIndex};
 use crate::format::RmxAssets;
 use crate::memory::FastMemory;
 use crate::model::{KvCache, RimexEngine, Workspace};
@@ -19,7 +20,10 @@ pub struct Candidate {
 #[derive(Debug, Clone, Default)]
 pub struct DecodeWithPrefixes {
     pub full: Vec<Candidate>,
-    pub prefix2: Vec<Candidate>,
+    /// Top-3 candidates covering the first `k` positions, for `k = 2..=n-1`
+    /// (`prefixes[k - 2]`). Lets a wrong middle syllable be fixed by picking
+    /// a corrected prefix instead of locking syllables one by one.
+    pub prefixes: Vec<Vec<Candidate>>,
     pub prefix1: Vec<Candidate>,
 }
 
@@ -31,6 +35,8 @@ pub struct BeamSearchDecoder {
     pub lexicon_weight: f32,
     pub tone_fuzzy: bool,
     pub tone_mismatch_penalty: f32,
+    /// Optional Boshiamy golden-core index (loaded from a TSV table file).
+    pub boshiamy: Option<Arc<BoshiamyIndex>>,
 }
 
 impl BeamSearchDecoder {
@@ -48,7 +54,12 @@ impl BeamSearchDecoder {
             lexicon_weight,
             tone_fuzzy: false,
             tone_mismatch_penalty: -3.5,
+            boshiamy: None,
         }
+    }
+
+    pub fn set_boshiamy_index(&mut self, index: Arc<BoshiamyIndex>) {
+        self.boshiamy = Some(index);
     }
 
     pub fn set_preference(&mut self, ch: &str, bias: f32) {
@@ -195,6 +206,164 @@ impl BeamSearchDecoder {
         Ok(score)
     }
 
+    /// Build one candidate list per Xiaohe syllable (with tone handling and
+    /// QWERTY typo tolerance baked in). The beam core only sees these lists.
+    pub fn positions_for_syllables(
+        &self,
+        syllables: &[[u8; 2]],
+        tones: Option<&[u8]>,
+        typo_tolerance: bool,
+    ) -> Vec<Vec<(usize, f32)>> {
+        syllables
+            .iter()
+            .enumerate()
+            .map(|(i, &syl)| {
+                let tone = tones.and_then(|t| t.get(i).copied()).unwrap_or(0);
+                self.get_syllable_candidates_with_tone(syl, tone, typo_tolerance)
+            })
+            .collect()
+    }
+
+    /// Fast path for all-singleton position lists: assemble the unique
+    /// candidate text directly (no beam forward steps). `collect_prefixes`
+    /// yields the first-char (and, when `positions.len() >= 3`, first-two-chars)
+    /// prefix candidates with first-token scores.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_singleton_positions(
+        &self,
+        positions: &[Vec<(usize, f32)>],
+        memory_key: &str,
+        rare_code: Option<[u8; 2]>,
+        init_logits: &[f32],
+        init_kv: &KvCache,
+        top_k: usize,
+        include_rare_on_single: bool,
+        collect_prefixes: bool,
+        memory: Option<&FastMemory>,
+        ws: &mut Workspace,
+    ) -> Result<DecodeWithPrefixes, String> {
+        let vocab = self.engine.cfg().vocab_size;
+        let mut log_probs = vec![0.0f32; vocab];
+        log_softmax_row(init_logits, &mut log_probs);
+        let tids: Vec<usize> = positions.iter().map(|p| p[0].0).collect();
+        let (first_tid, first_bias) = positions[0][0];
+        let score0 = log_probs[first_tid] + first_bias;
+        let text: String = tids.iter().map(|&t| self.assets.vocab[t].as_str()).collect();
+
+        let mut prefix1: Vec<Candidate> = Vec::new();
+        if collect_prefixes && positions.len() >= 2 {
+            prefix1.push(Candidate {
+                text: self.assets.vocab[first_tid].clone(),
+                score: score0,
+                token_ids: vec![first_tid],
+                is_rare_fallback: false,
+            });
+        }
+        let mut prefixes: Vec<Vec<Candidate>> = Vec::new();
+        if collect_prefixes && positions.len() >= 3 {
+            for k in 2..positions.len() {
+                let text: String = tids[..k]
+                    .iter()
+                    .map(|&t| self.assets.vocab[t].as_str())
+                    .collect();
+                prefixes.push(vec![Candidate {
+                    text,
+                    score: score0,
+                    token_ids: tids[..k].to_vec(),
+                    is_rare_fallback: false,
+                }]);
+            }
+        }
+
+        let mut candidates = vec![Candidate {
+            text,
+            score: score0,
+            token_ids: tids,
+            is_rare_fallback: false,
+        }];
+
+        if let Some(mem) = memory {
+            let top1_base = candidates.first().map(|c| c.score).unwrap_or(-15.0);
+            for (phrase, boost) in mem.lookup(memory_key) {
+                if let Some(existing) = candidates.iter_mut().find(|c| c.text == phrase) {
+                    existing.score += boost;
+                } else {
+                    let toks = self.assets.encode_text(&phrase);
+                    let valid_toks = !toks.is_empty()
+                        && !toks.contains(&self.assets.unk_id)
+                        && init_kv.seq_len + toks.len() <= self.engine.cfg().max_seq_len;
+                    let lm_sc = if valid_toks {
+                        self.score_phrase_from_kv(&toks, init_logits, init_kv, ws)
+                            .unwrap_or(top1_base)
+                    } else {
+                        top1_base
+                    };
+                    candidates.push(Candidate {
+                        text: phrase,
+                        score: lm_sc + boost,
+                        token_ids: toks,
+                        is_rare_fallback: false,
+                    });
+                }
+            }
+            candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+
+        if candidates.len() > top_k && !(include_rare_on_single && positions.len() == 1) {
+            candidates.truncate(top_k);
+        }
+
+        if include_rare_on_single && positions.len() == 1 {
+            if let Some(rc) = rare_code {
+                let rare_str = self.assets.lookup_rare_hanzi_str(rc);
+                if !rare_str.is_empty() {
+                    let min_sc = candidates.last().map(|c| c.score).unwrap_or(-20.0);
+                    let mut buf = [0u8; 4];
+                    for (idx, ch) in rare_str.chars().enumerate() {
+                        let s: &str = ch.encode_utf8(&mut buf);
+                        if candidates.iter().any(|c| c.text == s) {
+                            continue;
+                        }
+                        candidates.push(Candidate {
+                            text: s.to_string(),
+                            score: min_sc - 1.0 - (idx as f32) * 0.001,
+                            token_ids: Vec::new(),
+                            is_rare_fallback: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(DecodeWithPrefixes {
+            full: candidates,
+            prefixes,
+            prefix1,
+        })
+    }
+
+    /// Build one candidate list per Boshiamy code from the golden-core index.
+    /// Typo tolerance is intentionally unsupported for Boshiamy in v1.
+    pub fn positions_for_boshiamy(&self, codes: &[String]) -> Vec<Vec<(usize, f32)>> {
+        let Some(idx) = &self.boshiamy else {
+            return vec![Vec::new(); codes.len()];
+        };
+        codes
+            .iter()
+            .map(|code| {
+                idx.lookup(code)
+                    .iter()
+                    .map(|&tid| {
+                        (
+                            tid,
+                            self.pref_biases.get(&tid).copied().unwrap_or(0.0),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn decode_from_kv(
         &self,
         syllables: &[[u8; 2]],
@@ -237,14 +406,73 @@ impl BeamSearchDecoder {
         memory: Option<&FastMemory>,
         ws: &mut Workspace,
     ) -> Result<DecodeWithPrefixes, String> {
-        if syllables.is_empty() {
+        let positions = self.positions_for_syllables(syllables, tones, typo_tolerance);
+        let mut memory_key = String::with_capacity(syllables.len() * 2);
+        for syl in syllables {
+            memory_key.push(syl[0] as char);
+            memory_key.push(syl[1] as char);
+        }
+        self.decode_from_kv_positions(
+            &positions,
+            &memory_key,
+            syllables.first().copied(),
+            init_logits,
+            init_kv,
+            beam_size,
+            top_k,
+            include_rare_on_single,
+            collect_prefixes,
+            memory,
+            ws,
+        )
+    }
+
+    /// Beam-search core over pre-built per-position candidate lists.
+    /// `memory_key` is the FastMemory lookup key for the current positions;
+    /// `rare_code` enables the Xiaohe rare-Hanzi fallback for the first
+    /// position (only set for Xiaohe-family schemes).
+    pub fn decode_from_kv_positions(
+        &self,
+        positions: &[Vec<(usize, f32)>],
+        memory_key: &str,
+        rare_code: Option<[u8; 2]>,
+        init_logits: &[f32],
+        init_kv: &KvCache,
+        beam_size: usize,
+        top_k: usize,
+        include_rare_on_single: bool,
+        collect_prefixes: bool,
+        memory: Option<&FastMemory>,
+        ws: &mut Workspace,
+    ) -> Result<DecodeWithPrefixes, String> {
+        if positions.is_empty() {
             return Ok(DecodeWithPrefixes::default());
         }
         let vocab = self.engine.cfg().vocab_size;
-        let tone0 = tones.and_then(|t| t.first().copied()).unwrap_or(0);
-        let cands0 = self.get_syllable_candidates_with_tone(syllables[0], tone0, typo_tolerance);
+        let cands0: &[(usize, f32)] = &positions[0];
         if cands0.is_empty() {
             return Ok(DecodeWithPrefixes::default());
+        }
+
+        // Fast path: every position has exactly one candidate (e.g. the
+        // 1:1 Boshiamy golden core) - there is nothing for the beam to rank,
+        // so assemble directly from the init logits and skip the beam.
+        // The full candidate score is the first-token logprob + bias (the
+        // other positions are forced); FastMemory injection and the rare
+        // fallback below mirror the general path.
+        if positions.iter().all(|p| p.len() == 1) {
+            return self.decode_singleton_positions(
+                positions,
+                memory_key,
+                rare_code,
+                init_logits,
+                init_kv,
+                top_k,
+                include_rare_on_single,
+                collect_prefixes,
+                memory,
+                ws,
+            );
         }
 
         let mut log_probs_buf = vec![0.0f32; beam_size.max(1) * vocab];
@@ -258,7 +486,7 @@ impl BeamSearchDecoder {
 
         // Harvest all step-0 single-char candidates + rare Hanzi fallback without extra model work.
         let mut prefix1: Vec<Candidate> = Vec::new();
-        if collect_prefixes && syllables.len() >= 2 {
+        if collect_prefixes && positions.len() >= 2 {
             prefix1.reserve(scored0.len() + 32);
             for &(tid, sc) in &scored0 {
                 prefix1.push(Candidate {
@@ -268,8 +496,9 @@ impl BeamSearchDecoder {
                     is_rare_fallback: false,
                 });
             }
-            let rare_str = self.assets.lookup_rare_hanzi_str(syllables[0]);
-            if !rare_str.is_empty() {
+            if let Some(rc) = rare_code {
+                let rare_str = self.assets.lookup_rare_hanzi_str(rc);
+                if !rare_str.is_empty() {
                 let min_sc = prefix1.last().map(|c| c.score).unwrap_or(-20.0);
                 let mut buf = [0u8; 4];
                 for (idx, ch) in rare_str.chars().enumerate() {
@@ -284,9 +513,10 @@ impl BeamSearchDecoder {
                         is_rare_fallback: true,
                     });
                 }
+                }
             }
         }
-        let mut prefix2: Vec<Candidate> = Vec::new();
+        let mut prefixes: Vec<Vec<Candidate>> = Vec::new();
 
         let k0 = beam_size.min(scored0.len());
         let mut beam_scores: Vec<f32> = scored0[..k0].iter().map(|x| x.1).collect();
@@ -297,7 +527,7 @@ impl BeamSearchDecoder {
             .map(|&tid| self.assets.vocab[tid].clone())
             .collect();
 
-        if syllables.len() > 1 {
+        if positions.len() > 1 {
             let mut beam_kv = KvCache::new(self.engine.cfg(), beam_size.max(1));
             beam_kv.clone_from_other(init_kv);
             beam_kv.replicate_beam0(k0);
@@ -307,13 +537,12 @@ impl BeamSearchDecoder {
             let mut key_buf = String::with_capacity(32);
             let mut flat_scores: Vec<(usize, usize, f32)> = Vec::with_capacity(beam_size * 64);
 
-            for (step_idx, &syl) in syllables.iter().enumerate().skip(1) {
-                let tone_s = tones.and_then(|t| t.get(step_idx).copied()).unwrap_or(0);
-                let cands = self.get_syllable_candidates_with_tone(syl, tone_s, typo_tolerance);
+            for step_idx in 1..positions.len() {
+                let cands: &[(usize, f32)] = &positions[step_idx];
                 if cands.is_empty() {
                     return Ok(DecodeWithPrefixes {
                         full: Vec::new(),
-                        prefix2,
+                        prefixes,
                         prefix1,
                     });
                 }
@@ -397,18 +626,20 @@ impl BeamSearchDecoder {
                 beam_tokens = next_tokens;
                 beam_texts = next_texts;
 
-                if collect_prefixes && step_idx == 1 && syllables.len() >= 3 {
+                if collect_prefixes && step_idx + 1 < positions.len() {
+                    let mut group = Vec::with_capacity(3);
                     for i in 0..beam_texts.len().min(3) {
-                        prefix2.push(Candidate {
+                        group.push(Candidate {
                             text: beam_texts[i].clone(),
                             score: beam_scores[i],
                             token_ids: beam_tokens[i].clone(),
                             is_rare_fallback: false,
                         });
                     }
+                    prefixes.push(group);
                 }
 
-                if step_idx + 1 == syllables.len() {
+                if step_idx + 1 == positions.len() {
                     break;
                 }
 
@@ -418,7 +649,7 @@ impl BeamSearchDecoder {
             }
         }
 
-        let mut candidates: Vec<Candidate> = if syllables.len() == 1 {
+        let mut candidates: Vec<Candidate> = if positions.len() == 1 {
             // Keep ALL main-vocab candidates for 1-syllable queries (truncated by `top_k` below only if !include_rare_on_single).
             scored0
                 .iter()
@@ -445,12 +676,7 @@ impl BeamSearchDecoder {
 
         // FastMemory injection/boost
         if let Some(mem) = memory {
-            let mut key_str = String::with_capacity(syllables.len() * 2);
-            for syl in syllables {
-                key_str.push(syl[0] as char);
-                key_str.push(syl[1] as char);
-            }
-            let hits = mem.lookup(&key_str);
+            let hits = mem.lookup(memory_key);
             if !hits.is_empty() {
                 let top1_base = candidates.first().map(|c| c.score).unwrap_or(-15.0);
                 for (phrase, boost) in hits {
@@ -479,14 +705,15 @@ impl BeamSearchDecoder {
             }
         }
 
-        if candidates.len() > top_k && !(include_rare_on_single && syllables.len() == 1) {
+        if candidates.len() > top_k && !(include_rare_on_single && positions.len() == 1) {
             candidates.truncate(top_k);
         }
 
         // Single-syllable rare-Hanzi fallback appended AFTER AI-ranked candidates.
-        if include_rare_on_single && syllables.len() == 1 {
-            let rare_str = self.assets.lookup_rare_hanzi_str(syllables[0]);
-            if !rare_str.is_empty() {
+        if include_rare_on_single && positions.len() == 1 {
+            if let Some(rc) = rare_code {
+                let rare_str = self.assets.lookup_rare_hanzi_str(rc);
+                if !rare_str.is_empty() {
                 let min_sc = candidates.last().map(|c| c.score).unwrap_or(-20.0);
                 let mut buf = [0u8; 4];
                 for (idx, ch) in rare_str.chars().enumerate() {
@@ -501,12 +728,13 @@ impl BeamSearchDecoder {
                         is_rare_fallback: true,
                     });
                 }
+                }
             }
         }
 
         Ok(DecodeWithPrefixes {
             full: candidates,
-            prefix2,
+            prefixes,
             prefix1,
         })
     }
@@ -585,6 +813,103 @@ impl BeamSearchDecoder {
             beam_size,
             top_k,
             typo_tolerance,
+            include_rare_on_single,
+            memory,
+        )
+    }
+
+    /// Context-prefill decode over pre-built per-position candidate lists
+    /// (the positions-based counterpart of [`Self::decode_syllables`]).
+    pub fn decode_positions(
+        &self,
+        positions: &[Vec<(usize, f32)>],
+        memory_key: &str,
+        rare_code: Option<[u8; 2]>,
+        context_text: &str,
+        beam_size: usize,
+        top_k: usize,
+        include_rare_on_single: bool,
+        memory: Option<&FastMemory>,
+    ) -> Result<Vec<Candidate>, String> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_seq = self.engine.cfg().max_seq_len;
+        if positions.len() >= max_seq {
+            return Err(format!(
+                "Input positions ({}) exceed max_seq_len ({})",
+                positions.len(),
+                max_seq - 1
+            ));
+        }
+        let max_ctx = max_seq - 1 - positions.len();
+        let mut ctx_ids = if context_text.is_empty() {
+            Vec::new()
+        } else {
+            self.assets.encode_text(context_text)
+        };
+        if ctx_ids.len() > max_ctx {
+            let skip = ctx_ids.len() - max_ctx;
+            ctx_ids = ctx_ids[skip..].to_vec();
+        }
+
+        let mut prefix = Vec::with_capacity(1 + ctx_ids.len());
+        prefix.push(self.assets.bos_id);
+        prefix.extend_from_slice(&ctx_ids);
+
+        let mut kv = KvCache::new(self.engine.cfg(), 1);
+        let mut ws = Workspace::new(self.engine.cfg(), max_seq, beam_size.max(1));
+        self.engine
+            .forward_step(&prefix, 1, prefix.len(), &mut kv, &mut ws)?;
+        let init_logits = ws.logits[..self.engine.cfg().vocab_size].to_vec();
+
+        Ok(self
+            .decode_from_kv_positions(
+                positions,
+                memory_key,
+                rare_code,
+                &init_logits,
+                &kv,
+                beam_size,
+                top_k,
+                include_rare_on_single,
+                false,
+                memory,
+                &mut ws,
+            )?
+            .full)
+    }
+
+    /// Decode a continuous Boshiamy keystream via the golden-core index.
+    /// Typo tolerance is unsupported for Boshiamy in v1.
+    pub fn decode_boshiamy(
+        &self,
+        keys: &str,
+        context_text: &str,
+        beam_size: usize,
+        top_k: usize,
+        _typo_tolerance: bool,
+        include_rare_on_single: bool,
+        memory: Option<&FastMemory>,
+    ) -> Result<Vec<Candidate>, String> {
+        let Some(idx) = &self.boshiamy else {
+            return Err("Boshiamy table not loaded".to_string());
+        };
+        let Some((codes, _rem)) = segment_boshiamy(keys, idx, 1).into_iter().next() else {
+            return Err(format!("Cannot segment Boshiamy keystream: {keys:?}"));
+        };
+        if codes.is_empty() {
+            return Err(format!("No complete Boshiamy code in: {keys:?}"));
+        }
+        let positions = self.positions_for_boshiamy(&codes);
+        let memory_key = codes.join("");
+        self.decode_positions(
+            &positions,
+            &memory_key,
+            None,
+            context_text,
+            beam_size,
+            top_k,
             include_rare_on_single,
             memory,
         )
@@ -717,11 +1042,42 @@ impl RollingContextSession {
         collect_prefixes: bool,
         memory: Option<&FastMemory>,
     ) -> Result<DecodeWithPrefixes, String> {
-        if syllables.is_empty() {
+        let positions = self.decoder.positions_for_syllables(syllables, tones, typo_tolerance);
+        let mut memory_key = String::with_capacity(syllables.len() * 2);
+        for syl in syllables {
+            memory_key.push(syl[0] as char);
+            memory_key.push(syl[1] as char);
+        }
+        self.decode_positions_progressive_with_locked(
+            locked_text,
+            &positions,
+            &memory_key,
+            syllables.first().copied(),
+            beam_size,
+            top_k,
+            include_rare_on_single,
+            collect_prefixes,
+            memory,
+        )
+    }
+
+    pub fn decode_positions_progressive_with_locked(
+        &mut self,
+        locked_text: &str,
+        positions: &[Vec<(usize, f32)>],
+        memory_key: &str,
+        rare_code: Option<[u8; 2]>,
+        beam_size: usize,
+        top_k: usize,
+        include_rare_on_single: bool,
+        collect_prefixes: bool,
+        memory: Option<&FastMemory>,
+    ) -> Result<DecodeWithPrefixes, String> {
+        if positions.is_empty() {
             return Ok(DecodeWithPrefixes::default());
         }
-        if syllables.len() > self.max_len - 1 {
-            return Err(format!("Input syllables exceed session capacity {}", self.max_len - 1));
+        if positions.len() > self.max_len - 1 {
+            return Err(format!("Input positions exceed session capacity {}", self.max_len - 1));
         }
 
         let locked_ids = if locked_text.is_empty() {
@@ -731,23 +1087,23 @@ impl RollingContextSession {
         };
 
         if locked_ids.is_empty() {
-            if 1 + self.token_ids.len() + syllables.len() > self.max_len {
+            if 1 + self.token_ids.len() + positions.len() > self.max_len {
                 let keep = self
                     .window_keep
-                    .min(self.max_len.saturating_sub(1 + syllables.len()));
+                    .min(self.max_len.saturating_sub(1 + positions.len()));
                 let start = self.token_ids.len().saturating_sub(keep);
                 let slice = self.token_ids[start..].to_vec();
                 self.reset_prefill(&slice)?;
             }
 
-            return self.decoder.decode_from_kv_progressive(
-                syllables,
-                tones,
+            return self.decoder.decode_from_kv_positions(
+                positions,
+                memory_key,
+                rare_code,
                 &self.last_logits,
                 &self.kv_cache,
                 beam_size,
                 top_k,
-                typo_tolerance,
                 include_rare_on_single,
                 collect_prefixes,
                 memory,
@@ -760,7 +1116,7 @@ impl RollingContextSession {
         let mut tmp_kv = KvCache::new(self.decoder.engine.cfg(), 1);
         let max_ctx_tokens = self
             .max_len
-            .saturating_sub(1 + syllables.len() + locked_ids.len());
+            .saturating_sub(1 + positions.len() + locked_ids.len());
 
         if self.token_ids.len() <= max_ctx_tokens {
             tmp_kv.clone_from_other(&self.kv_cache);
@@ -776,7 +1132,7 @@ impl RollingContextSession {
             prefix.push(self.decoder.assets.bos_id);
             let skip = self.token_ids.len().saturating_sub(max_ctx_tokens);
             prefix.extend_from_slice(&self.token_ids[skip..]);
-            let room_left = (self.max_len - 1 - syllables.len()).saturating_sub(prefix.len() - 1);
+            let room_left = (self.max_len - 1 - positions.len()).saturating_sub(prefix.len() - 1);
             let l_take = locked_ids.len().min(room_left);
             let l_skip = locked_ids.len() - l_take;
             prefix.extend_from_slice(&locked_ids[l_skip..]);
@@ -790,14 +1146,14 @@ impl RollingContextSession {
         }
 
         let init_logits = self.ws.logits[..vocab].to_vec();
-        self.decoder.decode_from_kv_progressive(
-            syllables,
-            tones,
+        self.decoder.decode_from_kv_positions(
+            positions,
+            memory_key,
+            rare_code,
             &init_logits,
             &tmp_kv,
             beam_size,
             top_k,
-            typo_tolerance,
             include_rare_on_single,
             collect_prefixes,
             memory,

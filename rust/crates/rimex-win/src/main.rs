@@ -47,7 +47,9 @@ mod win_app {
     use crate::key_logic::{handle_key_event, HookAction, ShiftTapDetector};
     use crate::tray::{
         discover_models, show_context_menu, TrayIcon, IDM_CLEAR_CTX, IDM_EXIT, IDM_MODEL_BASE,
-        IDM_SCHEME_QUANPIN, IDM_SCHEME_XIAOHE, IDM_SCHEME_ZHUYIN, IDM_TOGGLE_AUTO_SPACE,
+        IDM_RELOAD_BOSHIAMIY, IDM_SCHEME_BOSHIAMI, IDM_SCHEME_QUANPIN, IDM_SCHEME_XIAOHE,
+        IDM_SCHEME_ZHUYIN,
+        IDM_TOGGLE_AUTO_SPACE,
         IDM_TOGGLE_INCOGNITO, IDM_TOGGLE_KEY_BOTH, IDM_TOGGLE_KEY_CTRL_SPACE,
         IDM_TOGGLE_KEY_SHIFT, IDM_TOGGLE_MODE, IDM_TOGGLE_THEME, IDM_TOGGLE_TYPO,
         IDM_TOGGLE_ZHUYIN_FUZZY, WM_TRAY_CALLBACK,
@@ -89,6 +91,12 @@ mod win_app {
         let weights = RmxModelWeights::load_file(&model_path)?;
         let engine = Arc::new(RimexEngine::new(weights, cfg.threads));
         let mut decoder = BeamSearchDecoder::new(engine, Arc::clone(assets), 0.6, 0.4);
+        // Best-effort: Boshiamy mode stays inert if the golden-core TSV is absent.
+        if let Ok(idx) =
+            rimex_core::boshiamy::BoshiamyIndex::load_file(exe_dir.join(&cfg.boshiamy_table), assets)
+        {
+            decoder.set_boshiamy_index(Arc::new(idx));
+        }
         for (ch, bias) in &cfg.prefs {
             decoder.set_preference(ch, *bias);
         }
@@ -118,6 +126,7 @@ mod win_app {
             InputScheme::Xiaohe => "小鶴",
             InputScheme::Zhuyin => "注音",
             InputScheme::Quanpin => "全拼",
+            InputScheme::Boshiamy => "嘸蝦米",
         }
     }
 
@@ -469,6 +478,13 @@ mod win_app {
                                 sync_ui_state(st);
                                 should_refresh = true;
                             }
+                            IDM_SCHEME_BOSHIAMI => {
+                                st.ime.set_scheme(InputScheme::Boshiamy);
+                                st.cfg.scheme = InputScheme::Boshiamy;
+                                st.cfg.save(&st.ini_path);
+                                sync_ui_state(st);
+                                should_refresh = true;
+                            }
                             IDM_TOGGLE_AUTO_SPACE => {
                                 st.ime.auto_space_en = !st.ime.auto_space_en;
                                 st.cfg.auto_space_en = st.ime.auto_space_en;
@@ -521,6 +537,28 @@ mod win_app {
                                 };
                                 st.cfg.save(&st.ini_path);
                                 sync_ui_state(st);
+                                should_refresh = true;
+                            }
+                            IDM_RELOAD_BOSHIAMIY => {
+                                // Rebuild the session so build_ime_session
+                                // re-reads boshiamy_table from disk.
+                                let prev_ascii = st.ime.ascii_mode;
+                                let prev_scheme = st.ime.scheme;
+                                let prev_auto_space = st.ime.auto_space_en;
+                                let prev_zy_fuzzy = st.ime.zhuyin_tone_fuzzy;
+                                st.ime.clear_composition();
+                                let next_cfg = st.cfg.clone();
+                                if let Ok(mut new_ime) =
+                                    build_ime_session(&st.exe_dir, &next_cfg, &st.assets)
+                                {
+                                    new_ime.ascii_mode = prev_ascii;
+                                    new_ime.scheme = prev_scheme;
+                                    new_ime.auto_space_en = prev_auto_space;
+                                    new_ime.zhuyin_tone_fuzzy = prev_zy_fuzzy;
+                                    st.ime = new_ime;
+                                    st.cfg = next_cfg;
+                                    sync_ui_state(st);
+                                }
                                 should_refresh = true;
                             }
                             IDM_CLEAR_CTX => {

@@ -201,6 +201,20 @@ Rimex/
 
 ---
 
+## 七之四、v0.3.3：嘸蝦米方案與選單重整（2026-12-21）
+
+**嘸蝦米（Boshiamy）新方案**：以 jdh8 GPLv3+ ibus-table 為底，`tools/build_boshiamy_golden.py` 只收 `freq==100` 全碼 + 單鍵 `freq==99`，生成 `exports/boshiamy.tsv` golden core（29,116 條、碼→字 1:1 零同碼、詞表覆蓋 98.63%）。Rust 核心新增 `boshiamy.rs`（TSV 索引 + 變長碼 DP 切分），解碼器泛化為「每位置候選清單」，全單元候選皆 1 時短路跳過 beam。預設方案仍為小鶴雙拼。
+
+**中間字修正**：解碼器收集所有前綴長度（前 k 音節 top-3）的候選，翻頁選含修正字的前綴即可逐段鎖定，不必從第一個音節逐字鎖。
+
+**選單重整**：托盤選單平鋪（子選單在 Windows 11 渲染異常，已回退），方案順序小鶴 → 嘸蝦米 → 注音 → 全拼，切換鍵 Ctrl+Space 優先；容錯／注音容錯加作用範圍標籤與灰階；模型人工標籤；候選條加操作提示、移除預覽括弧、統一「送出」用字。
+
+**修復**：`IDM_SCHEME_BOSHIAMI` 漏 import 導致 match catch-all 綁定吞掉後續 arm（含「結束」），已補上；退出路徑保留 `PostQuitMessage`。
+
+**驗證**：Python **44/44**、Rust **30/30**（core）+ **4/4**（win）；`rimex-win.exe`（x86_64-pc-windows-gnu）與 `rimex-cli` 重建通過。
+
+---
+
 ## 八、後續待辦與開源路線圖
 
 ### 短期（日常手感打磨）

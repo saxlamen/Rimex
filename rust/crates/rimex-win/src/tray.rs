@@ -23,6 +23,8 @@ pub const IDM_TOGGLE_KEY_BOTH: usize = 1012;
 pub const IDM_SCHEME_XIAOHE: usize = 1020;
 pub const IDM_SCHEME_ZHUYIN: usize = 1021;
 pub const IDM_SCHEME_QUANPIN: usize = 1022;
+pub const IDM_SCHEME_BOSHIAMI: usize = 1023;
+pub const IDM_RELOAD_BOSHIAMIY: usize = 1024;
 pub const IDM_EXIT: usize = 1099;
 pub const IDM_MODEL_BASE: usize = 2000;
 
@@ -182,6 +184,32 @@ pub fn discover_models(exe_dir: &Path) -> Vec<String> {
     models
 }
 
+/// Human label for a model file (e.g. `rimex_8m_q8.rmx` -> `8M Q8（快）`).
+pub fn model_label(name: &str) -> String {
+    let stem = name.strip_suffix(".rmx").unwrap_or(name);
+    let mut parts = stem.rsplit('_');
+    let quant = parts.next().and_then(|q| q.strip_prefix('q'));
+    let size = parts.next().and_then(|sz| sz.strip_suffix('m'));
+    match (size, quant) {
+        (Some(size), Some(quant)) if !size.is_empty() && !quant.is_empty() => {
+            let speed = if size.parse::<u32>().unwrap_or(0) <= 8 {
+                "快"
+            } else {
+                "準"
+            };
+            format!("{size}M Q{quant}（{speed}）")
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Menu flags for a checked radio/toggle item, optionally greyed out.
+fn item_flags(active: bool, greyed: bool) -> UINT {
+    MF_STRING
+        | if active { MF_CHECKED } else { 0 }
+        | if greyed { MF_GRAYED } else { 0 }
+}
+
 pub fn show_context_menu(
     hwnd: HWND,
     ascii_mode: bool,
@@ -195,6 +223,9 @@ pub fn show_context_menu(
     active_model: &str,
     available_models: &[String],
 ) {
+    // Flat menu (no MF_POPUP submenus): on this Windows 11 build MF_POPUP
+    // items rendered as side-by-side columns instead of flyouts, so the
+    // menu stays flat with section separators instead.
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
         return;
@@ -205,69 +236,72 @@ pub fn show_context_menu(
     } else {
         "切換為英文模式"
     };
-    let w_mode = to_wide_null(mode_label);
-    let w_sc_zy = to_wide_null("輸入方案: 注音 (Zhuyin)");
-    let w_sc_xh = to_wide_null("輸入方案: 小鶴雙拼 (Xiaohe)");
-    let w_sc_qp = to_wide_null("輸入方案: 全拼 (Quanpin)");
     unsafe {
-        AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MODE, w_mode.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MODE, to_wide_null(mode_label).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+
+    // 輸入方案 (order: 小鶴 -> 嘸蝦米 -> 注音 -> 全拼)
+    unsafe {
         AppendMenuW(
             menu,
-            MF_STRING | if scheme == InputScheme::Zhuyin { MF_CHECKED } else { 0 },
-            IDM_SCHEME_ZHUYIN,
-            w_sc_zy.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | if scheme == InputScheme::Xiaohe { MF_CHECKED } else { 0 },
+            item_flags(scheme == InputScheme::Xiaohe, false),
             IDM_SCHEME_XIAOHE,
-            w_sc_xh.as_ptr(),
+            to_wide_null("輸入方案: 小鶴雙拼 (Xiaohe)").as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if scheme == InputScheme::Quanpin { MF_CHECKED } else { 0 },
+            item_flags(scheme == InputScheme::Boshiamy, false),
+            IDM_SCHEME_BOSHIAMI,
+            to_wide_null("輸入方案: 嘸蝦米 (Boshiamy)").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            item_flags(scheme == InputScheme::Zhuyin, false),
+            IDM_SCHEME_ZHUYIN,
+            to_wide_null("輸入方案: 注音 (Zhuyin)").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            item_flags(scheme == InputScheme::Quanpin, false),
             IDM_SCHEME_QUANPIN,
-            w_sc_qp.as_ptr(),
+            to_wide_null("輸入方案: 全拼 (Quanpin)").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     }
 
-    let w_tk_shift = to_wide_null("切換鍵: Shift");
-    let w_tk_ctrl = to_wide_null("切換鍵: Ctrl+Space");
-    let w_tk_both = to_wide_null("切換鍵: Shift + Ctrl+Space");
+    // 切換鍵 (order: Ctrl+Space -> Shift -> Both)
     unsafe {
         AppendMenuW(
             menu,
-            MF_STRING | if toggle_key == ToggleKey::Shift { MF_CHECKED } else { 0 },
-            IDM_TOGGLE_KEY_SHIFT,
-            w_tk_shift.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | if toggle_key == ToggleKey::CtrlSpace { MF_CHECKED } else { 0 },
+            item_flags(toggle_key == ToggleKey::CtrlSpace, false),
             IDM_TOGGLE_KEY_CTRL_SPACE,
-            w_tk_ctrl.as_ptr(),
+            to_wide_null("切換鍵: Ctrl+Space").as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if toggle_key == ToggleKey::Both { MF_CHECKED } else { 0 },
+            item_flags(toggle_key == ToggleKey::Shift, false),
+            IDM_TOGGLE_KEY_SHIFT,
+            to_wide_null("切換鍵: Shift").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            item_flags(toggle_key == ToggleKey::Both, false),
             IDM_TOGGLE_KEY_BOTH,
-            w_tk_both.as_ptr(),
+            to_wide_null("切換鍵: Shift + Ctrl+Space").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     }
 
+    // 模型 (human labels instead of raw file names)
     for (idx, m) in available_models.iter().enumerate() {
-        let label = format!("模型: {m}");
-        let w = to_wide_null(&label);
-        let flags = if m == active_model {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
         unsafe {
-            AppendMenuW(menu, flags, IDM_MODEL_BASE + idx, w.as_ptr());
+            AppendMenuW(
+                menu,
+                item_flags(m == active_model, false),
+                IDM_MODEL_BASE + idx,
+                to_wide_null(&model_label(m)).as_ptr(),
+            );
         }
     }
     if !available_models.is_empty() {
@@ -276,49 +310,62 @@ pub fn show_context_menu(
         }
     }
 
-    let w_auto_sp = to_wide_null("中英自動補空白");
-    let w_zy_fuzzy = to_wide_null("注音聲調容錯 (含免聲調連打)");
-    let w_typo = to_wide_null("容錯模式 (鄰近鍵糾錯)");
-    let w_incog = to_wide_null("無痕模式 (不寫入硬碟)");
-    let w_theme = to_wide_null("深色主題");
-    let w_clear = to_wide_null("清空 128 字上下文");
-    let w_exit = to_wide_null("結束 Rimex");
-
+    // Toggles (greyed when the current scheme cannot use them)
+    let typo_greyed = !matches!(scheme, InputScheme::Xiaohe | InputScheme::Quanpin);
+    let zy_greyed = scheme != InputScheme::Zhuyin;
     unsafe {
         AppendMenuW(
             menu,
-            MF_STRING | if auto_space_en { MF_CHECKED } else { 0 },
+            item_flags(auto_space_en, false),
             IDM_TOGGLE_AUTO_SPACE,
-            w_auto_sp.as_ptr(),
+            to_wide_null("中英自動補空白").as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if zhuyin_tone_fuzzy { MF_CHECKED } else { 0 },
-            IDM_TOGGLE_ZHUYIN_FUZZY,
-            w_zy_fuzzy.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | if typo { MF_CHECKED } else { 0 },
+            item_flags(typo, typo_greyed),
             IDM_TOGGLE_TYPO,
-            w_typo.as_ptr(),
+            to_wide_null("容錯模式（小鶴／全拼）").as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if incognito { MF_CHECKED } else { 0 },
+            item_flags(zhuyin_tone_fuzzy, zy_greyed),
+            IDM_TOGGLE_ZHUYIN_FUZZY,
+            to_wide_null("注音聲調容錯（僅注音）").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            item_flags(incognito, false),
             IDM_TOGGLE_INCOGNITO,
-            w_incog.as_ptr(),
+            to_wide_null("無痕模式 (不寫入硬碟)").as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if dark_theme { MF_CHECKED } else { 0 },
+            item_flags(dark_theme, false),
             IDM_TOGGLE_THEME,
-            w_theme.as_ptr(),
+            to_wide_null("深色主題").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, IDM_CLEAR_CTX, w_clear.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_CLEAR_CTX,
+            to_wide_null("清空 128 字上下文").as_ptr(),
+        );
+        if scheme == InputScheme::Boshiamy {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_RELOAD_BOSHIAMIY,
+                to_wide_null("重新載入無蝦米碼表").as_ptr(),
+            );
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, IDM_EXIT, w_exit.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_EXIT,
+            to_wide_null("結束 Rimex").as_ptr(),
+        );
 
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
@@ -333,5 +380,19 @@ pub fn show_context_menu(
             std::ptr::null(),
         );
         DestroyMenu(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_model_label() {
+        assert_eq!(model_label("rimex_8m_q8.rmx"), "8M Q8（快）");
+        assert_eq!(model_label("rimex_26m_q4.rmx"), "26M Q4（準）");
+        assert_eq!(model_label("rimex_26m_q8.rmx"), "26M Q8（準）");
+        assert_eq!(model_label("custom.rmx"), "custom.rmx");
+        assert_eq!(model_label("assets.rmx"), "assets.rmx");
     }
 }

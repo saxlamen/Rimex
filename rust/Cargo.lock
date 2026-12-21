@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "rimex-cli"
-version = "0.1.0"
+version = "0.3.3"
 dependencies = [
  "rimex-core",
 ]
 
 [[package]]
 name = "rimex-core"
-version = "0.1.0"
+version = "0.3.3"
 
 [[package]]
 name = "rimex-win"
-version = "0.1.0"
+version = "0.3.3"
 dependencies = [
  "rimex-core",
 ]

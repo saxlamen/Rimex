@@ -1,3 +1,4 @@
+pub mod boshiamy;
 pub mod decoder;
 pub mod english;
 pub mod f16;

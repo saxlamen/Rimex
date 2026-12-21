@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::boshiamy::segment_boshiamy_best;
 use crate::decoder::{DecodeWithPrefixes, RollingContextSession};
 use crate::english::{apply_auto_space_en, apply_pangu_internal, EnglishEngine};
 use crate::memory::FastMemory;
@@ -294,6 +295,33 @@ impl ImeSession {
                     format!("{locked_t}·{}", self.raw_keys)
                 }
             }
+            InputScheme::Boshiamy => {
+                let (codes, _ends, rem) = match &self.rolling.decoder.boshiamy {
+                    Some(idx) => segment_boshiamy_best(&self.raw_keys, idx),
+                    None => (Vec::new(), Vec::new(), self.raw_keys.clone()),
+                };
+                if let Some(top) = self.candidates.first() {
+                    if top.is_english {
+                        preedit.push_str(&top.text);
+                    } else if !codes.is_empty() {
+                        preedit.push_str(&top.text);
+                        if !rem.is_empty() {
+                            preedit.push_str(&rem);
+                        }
+                    } else {
+                        preedit.push_str(&self.raw_keys);
+                    }
+                } else {
+                    preedit.push_str(&self.raw_keys);
+                }
+                if locked_t.is_empty() {
+                    self.raw_keys.clone()
+                } else if self.raw_keys.is_empty() {
+                    locked_t
+                } else {
+                    format!("{locked_t}·{}", self.raw_keys)
+                }
+            }
         };
 
         SessionContext {
@@ -317,15 +345,32 @@ impl ImeSession {
         s
     }
 
-    fn assemble_chinese_candidates(
+    /// Cumulative key strings: `cumulative_keys(["sa", "nvnf"])` ->
+    /// `["sa", "sanvnf"]` (used as FastMemory keys and prefix consumed keys).
+    fn cumulative_keys(parts: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(parts.len());
+        let mut acc = String::new();
+        for part in parts {
+            acc.push_str(part);
+            out.push(acc.clone());
+        }
+        out
+    }
+
+    /// Assemble session candidates from pre-built per-position candidate
+    /// lists. `prefix_keys[k]` is the key string covering the first `k + 1`
+    /// positions (the FastMemory key and `consumed_xiaohe` for prefix
+    /// candidates); `rare_code` enables the Xiaohe rare-Hanzi fallback.
+    fn assemble_position_candidates(
         &mut self,
-        syllables: &[[u8; 2]],
-        tones: Option<&[u8]>,
+        positions: &[Vec<(usize, f32)>],
         syl_end_bytes: &[usize],
+        prefix_keys: &[String],
         include_extra_english: bool,
+        rare_code: Option<[u8; 2]>,
     ) {
-        let n_syl = syllables.len();
-        if n_syl == 0 {
+        let n_pos = positions.len();
+        if n_pos == 0 {
             self.candidates.clear();
             self.single_char_start_idx = 0;
             self.page = 0;
@@ -335,25 +380,26 @@ impl ImeSession {
         self.rolling.decoder.tone_fuzzy =
             self.zhuyin_tone_fuzzy && self.scheme == InputScheme::Zhuyin;
         let locked_txt = self.locked_text();
-        let top_k = if n_syl == 1 { usize::MAX } else { 5 };
+        let top_k = if n_pos == 1 { usize::MAX } else { 5 };
+        let memory_key = prefix_keys.last().map_or("", String::as_str);
 
         let decoded = self
             .rolling
-            .decode_syllables_progressive_with_locked(
+            .decode_positions_progressive_with_locked(
                 &locked_txt,
-                syllables,
-                tones,
+                positions,
+                memory_key,
+                rare_code,
                 self.beam_size,
                 top_k,
-                self.typo_tolerance && self.scheme != InputScheme::Zhuyin,
                 true,
-                n_syl >= 2,
+                n_pos >= 2,
                 Some(&self.memory),
             )
             .unwrap_or_default();
 
-        let full_consumed = syl_end_bytes[n_syl - 1];
-        let full_xiaohe = Self::codes_to_xiaohe_str(syllables);
+        let full_consumed = syl_end_bytes[n_pos - 1];
+        let full_xiaohe = prefix_keys.last().cloned().unwrap_or_default();
 
         let mut assembled: Vec<SessionCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -396,11 +442,15 @@ impl ImeSession {
             }
         }
 
-        // 3. If >= 3 syllables remain, add Top-3 2-syllable prefix candidates
-        if n_syl >= 3 {
-            let p2_consumed = syl_end_bytes[1];
-            let p2_xiaohe = Self::codes_to_xiaohe_str(&syllables[..2]);
-            for c in decoded.prefix2 {
+        // 3. Prefix candidates for the first k positions (k = 2..=n-1),
+        //    top-3 each: a wrong middle syllable can be fixed by picking a
+        //    corrected prefix, which locks those syllables and re-decodes
+        //    the rest with the locked text as context.
+        for (idx, group) in decoded.prefixes.into_iter().enumerate() {
+            let k = idx + 2;
+            let consumed = syl_end_bytes[k - 1];
+            let key = prefix_keys[k - 1].clone();
+            for c in group {
                 if seen.insert(c.text.clone()) {
                     assembled.push(SessionCandidate {
                         text: c.text,
@@ -408,18 +458,18 @@ impl ImeSession {
                         is_rare_fallback: c.is_rare_fallback,
                         is_english: false,
                         is_mixed: false,
-                        consumed_keys: p2_consumed,
-                        consumed_xiaohe: p2_xiaohe.clone(),
+                        consumed_keys: consumed,
+                        consumed_xiaohe: key.clone(),
                     });
                 }
             }
         }
 
         // 4. If >= 2 syllables remain, append ALL 1st-syllable single-char candidates + rare Hanzi
-        if n_syl >= 2 {
+        if n_pos >= 2 {
             self.single_char_start_idx = assembled.len();
             let p1_consumed = syl_end_bytes[0];
-            let p1_xiaohe = Self::codes_to_xiaohe_str(&syllables[..1]);
+            let p1_xiaohe = prefix_keys[0].clone();
             for c in decoded.prefix1 {
                 if seen.insert(c.text.clone()) {
                     assembled.push(SessionCandidate {
@@ -632,7 +682,21 @@ impl ImeSession {
                 }
 
                 let include_extra_en = all_valid && len >= 2 && self.locked_segments.is_empty();
-                self.assemble_chinese_candidates(&syls, None, &ends, include_extra_en);
+                let typo = self.typo_tolerance;
+                let positions = self
+                    .rolling
+                    .decoder
+                    .positions_for_syllables(&syls, None, typo);
+                let prefix_keys = Self::cumulative_keys(
+                    &syls.iter().map(|c| Self::codes_to_xiaohe_str(&[*c])).collect::<Vec<_>>(),
+                );
+                self.assemble_position_candidates(
+                    &positions,
+                    &ends,
+                    &prefix_keys,
+                    include_extra_en,
+                    syls.first().copied(),
+                );
             }
             InputScheme::Quanpin => {
                 let valid = is_valid_quanpin_stream(&self.raw_keys);
@@ -666,7 +730,21 @@ impl ImeSession {
                 let include_extra_en = rem.is_empty()
                     && self.raw_keys.len() >= 2
                     && self.locked_segments.is_empty();
-                self.assemble_chinese_candidates(&syls, None, &ends, include_extra_en);
+                let typo = self.typo_tolerance;
+                let positions = self
+                    .rolling
+                    .decoder
+                    .positions_for_syllables(&syls, None, typo);
+                let prefix_keys = Self::cumulative_keys(
+                    &syls.iter().map(|c| Self::codes_to_xiaohe_str(&[*c])).collect::<Vec<_>>(),
+                );
+                self.assemble_position_candidates(
+                    &positions,
+                    &ends,
+                    &prefix_keys,
+                    include_extra_en,
+                    syls.first().copied(),
+                );
             }
             InputScheme::Zhuyin => {
                 let (spans, _pending) = parse_zhuyin_stream_with_options(
@@ -684,7 +762,64 @@ impl ImeSession {
                 let syls: Vec<[u8; 2]> = spans.iter().map(|(s, _)| s.code).collect();
                 let tones: Vec<u8> = spans.iter().map(|(s, _)| s.tone).collect();
                 let ends: Vec<usize> = spans.iter().map(|&(_, e)| e).collect();
-                self.assemble_chinese_candidates(&syls, Some(&tones), &ends, false);
+                let positions = self
+                    .rolling
+                    .decoder
+                    .positions_for_syllables(&syls, Some(&tones), false);
+                let prefix_keys = Self::cumulative_keys(
+                    &syls.iter().map(|c| Self::codes_to_xiaohe_str(&[*c])).collect::<Vec<_>>(),
+                );
+                self.assemble_position_candidates(
+                    &positions,
+                    &ends,
+                    &prefix_keys,
+                    false,
+                    syls.first().copied(),
+                );
+            }
+            InputScheme::Boshiamy => {
+                let Some(idx) = self.rolling.decoder.boshiamy.clone() else {
+                    // No golden-core table loaded: Boshiamy stays inert.
+                    self.candidates.clear();
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                };
+                let keys = self.raw_keys.to_ascii_lowercase();
+                let (codes, ends, rem) = segment_boshiamy_best(&keys, &idx);
+                if codes.is_empty() {
+                    // Pending incomplete code (a prefix) waits for more keys;
+                    // anything else falls back to English (like Xiaohe).
+                    if !idx.is_valid_prefix(&keys) && keys.len() >= 2 && self.locked_segments.is_empty() {
+                        self.set_english_only_candidates();
+                    } else {
+                        self.candidates.clear();
+                    }
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                }
+                let positions = self.rolling.decoder.positions_for_boshiamy(&codes);
+                if positions.iter().any(|p| p.is_empty()) {
+                    self.candidates.clear();
+                    self.single_char_start_idx = 0;
+                    self.page = 0;
+                    self.highlighted = 0;
+                    return;
+                }
+                let prefix_keys = Self::cumulative_keys(&codes);
+                let include_extra_en = rem.is_empty()
+                    && self.raw_keys.len() >= 2
+                    && self.locked_segments.is_empty();
+                self.assemble_position_candidates(
+                    &positions,
+                    &ends,
+                    &prefix_keys,
+                    include_extra_en,
+                    None,
+                );
             }
         }
     }
@@ -726,6 +861,13 @@ impl ImeSession {
                 let end = spans.last().map(|&(_, e)| e).unwrap_or(0);
                 (end, pending)
             }
+            InputScheme::Boshiamy => match &self.rolling.decoder.boshiamy {
+                Some(idx) => {
+                    let (_codes, ends, rem) = segment_boshiamy_best(&self.raw_keys, idx);
+                    (ends.last().copied().unwrap_or(0), rem)
+                }
+                None => (0, self.raw_keys.clone()),
+            },
         }
     }
 
@@ -1063,6 +1205,14 @@ impl ImeSession {
                     return true;
                 }
             }
+            InputScheme::Boshiamy => {
+                if (b'a' as u32..=b'z' as u32).contains(&key) {
+                    let ch = (key as u8) as char;
+                    self.raw_keys.push(ch);
+                    self.refresh_candidates();
+                    return true;
+                }
+            }
         }
 
         // Standard Chinese punctuation in Xiaohe / Quanpin (or Shifted ?, !, : in Zhuyin)
@@ -1150,7 +1300,7 @@ pub fn find_interleaved_split(
     match scheme {
         InputScheme::Xiaohe => find_interleaved_split_xiaohe(keys, english),
         InputScheme::Quanpin => find_interleaved_split_quanpin(keys, english),
-        InputScheme::Zhuyin => None,
+        InputScheme::Zhuyin | InputScheme::Boshiamy => None,
     }
 }
 
@@ -1614,6 +1764,105 @@ mod tests {
         let top2 = ctx2.candidates[0].0.to_lowercase();
         assert!(top2.contains("rustdesk"), "top2={top2}");
         assert!(top2.contains("來遠端操作嗎"), "top2={top2}");
+    }
+
+    fn make_session_boshiamy() -> ImeSession {
+        let mut ime = make_session();
+        let table_path = Path::new("../../../exports/boshiamy.tsv");
+        assert!(table_path.exists(), "missing exports/boshiamy.tsv");
+        let idx = crate::boshiamy::BoshiamyIndex::load_file(
+            table_path,
+            &ime.rolling.decoder.assets,
+        )
+        .unwrap();
+        assert!(!idx.is_empty());
+        ime.rolling.decoder.set_boshiamy_index(std::sync::Arc::new(idx));
+        ime.set_scheme(InputScheme::Boshiamy);
+        ime
+    }
+
+    #[test]
+    fn test_boshiamy_single_and_multi_char() {
+        let mut ime = make_session_boshiamy();
+        for &b in b"sa" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert!(ime.get_context().candidates.iter().any(|(t, _)| t == "小"));
+        assert!(ime.process_key(KEY_ESCAPE, 0));
+
+        for &b in b"nvnf" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert!(ime.get_context().candidates.iter().any(|(t, _)| t == "鶴"));
+        assert!(ime.process_key(KEY_ESCAPE, 0));
+
+        for &b in b"sanvnf" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        let ctx = ime.get_context();
+        assert_eq!(ctx.candidates[0].0, "小鶴");
+        assert_eq!(ctx.raw_keys, "sanvnf");
+        select_target_with_paging(&mut ime, "小鶴");
+        assert_eq!(ime.take_commit().as_deref(), Some("小鶴"));
+    }
+
+    #[test]
+    fn test_boshiamy_without_index_is_inert() {
+        let mut ime = make_session();
+        ime.set_scheme(InputScheme::Boshiamy);
+        for &b in b"sa" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert!(ime.get_context().candidates.is_empty());
+    }
+
+    #[test]
+    fn test_prefix_candidates_fix_middle_syllable() {
+        let mut ime = make_session();
+        for &b in b"woyeycquiifj" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        // Prefix groups for k=2..=4 must be present alongside full (5-char)
+        // and single-char candidates (check the full assembled list, not
+        // just the first page shown by get_context()).
+        assert!(ime.candidates.iter().any(|c| c.text.chars().count() == 3));
+        assert!(ime.candidates.iter().any(|c| c.text.chars().count() == 4));
+        // Picking a 3-char prefix locks the first three syllables and
+        // re-decodes the remaining "iifj" with the locked text as context.
+        let prefix3 = ime
+            .candidates
+            .iter()
+            .find(|c| c.text.chars().count() == 3)
+            .map(|c| c.text.clone())
+            .expect("a 3-char prefix candidate");
+        // Page down from the full-phrase page (no Tab: it would jump past
+        // the prefix groups straight to the single-char page).
+        loop {
+            let ctx = ime.get_context();
+            if let Some((slot, _)) = ctx.candidates.iter().enumerate().find(|(_, (t, _))| *t == prefix3) {
+                assert!(ime.process_key(b'1' as u32 + slot as u32, 0));
+                break;
+            }
+            let total_pages = (ctx.total_candidates + ctx.page_size - 1) / ctx.page_size;
+            assert!(ctx.page + 1 < total_pages, "prefix '{prefix3}' not found");
+            assert!(ime.process_key(KEY_PAGE_DOWN, 0));
+        }
+        assert!(ime.take_commit().is_none());
+        let ctx2 = ime.get_context();
+        assert!(ctx2.raw_keys.ends_with("·quiifj"), "raw_keys={}", ctx2.raw_keys);
+    }
+
+    #[test]
+    fn test_tab_jumps_to_single_char_page() {
+        let mut ime = make_session();
+        for &b in b"jbtm" {
+            assert!(ime.process_key(b as u32, 0));
+        }
+        assert_eq!(ime.get_context().page, 0);
+        assert!(ime.process_key(KEY_TAB, 0));
+        let ctx = ime.get_context();
+        assert!(ctx.page > 0, "expected single-char page, got page {}", ctx.page);
+        assert_eq!(ctx.candidates[0].0.chars().count(), 1);
     }
 }
 

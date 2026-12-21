@@ -14,6 +14,7 @@ pub enum InputScheme {
     Xiaohe,
     Zhuyin,
     Quanpin,
+    Boshiamy,
 }
 
 impl InputScheme {
@@ -22,6 +23,7 @@ impl InputScheme {
             InputScheme::Xiaohe => "xiaohe",
             InputScheme::Zhuyin => "zhuyin",
             InputScheme::Quanpin => "quanpin",
+            InputScheme::Boshiamy => "boshiamy",
         }
     }
 
@@ -30,6 +32,7 @@ impl InputScheme {
             "xiaohe" | "shuangpin" | "sp" => Some(InputScheme::Xiaohe),
             "zhuyin" | "bopomofo" | "zy" => Some(InputScheme::Zhuyin),
             "quanpin" | "pinyin" | "qp" => Some(InputScheme::Quanpin),
+            "boshiamy" | "wushuang" | "wuxiaomi" | "liu" | "bm" => Some(InputScheme::Boshiamy),
             _ => None,
         }
     }
